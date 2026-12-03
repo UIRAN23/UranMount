@@ -405,12 +405,10 @@ static const char *um_vpath(const struct um_walk *ctx)
 
 static int dir_has_real_content(int fd)
 {
-	int dupfd = dup(fd);
-	if (dupfd < 0) return -errno;
-	lseek(dupfd, 0, SEEK_SET);
-	DIR *d = fdopendir(dupfd);
-	if (!d) { int e = -errno; close(dupfd); return e; }
-	rewinddir(d);
+	int nfd = openat(fd, ".", O_RDONLY | O_DIRECTORY);
+	if (nfd < 0) return -errno;
+	DIR *d = fdopendir(nfd);
+	if (!d) { int e = -errno; close(nfd); return e; }
 	int result = 0;
 	struct dirent *e;
 
@@ -535,18 +533,14 @@ static int walk_module_dir(struct um_walk *ctx, int parent_fd, const char *name,
 			return 0;
 		if (!strncmp(name, ".wh.", 4) && name[4]) {
 			/* Rewrite virtual suffix to target name for whiteout rule */
-			size_t plen = strlen(ctx->path);
 			char *slash = strrchr(ctx->path, '/');
 			if (slash) {
-				size_t save_len = plen;
 				char save_buf[NAME_MAX + 1];
 				snprintf(save_buf, sizeof(save_buf), "%s", slash + 1);
 				snprintf(slash + 1, sizeof(ctx->path) - (size_t)(slash + 1 - ctx->path),
 					 "%s", name + 4);
 				emit_walk_rule(ctx, UM_FLAG_WHITEOUT, NULL);
-				snprintf(ctx->path, sizeof(ctx->path), "%.*s", (int)save_len, ctx->path);
-				snprintf(slash + 1, sizeof(ctx->path) - (size_t)(slash + 1 - ctx->path),
-					 "%s", save_buf);
+				strcpy(slash + 1, save_buf);
 			}
 			return 0;
 		}
@@ -609,14 +603,22 @@ int um_walk_partitions(struct um_walk *ctx, const char *override_targets)
 	int nseen = 0;
 
 	for (int i = 0; i < nparts; i++) {
-		char pdir[PATH_MAX];
-		struct stat st;
+		char pdir[PATH_MAX], sys_sub[PATH_MAX];
+		struct stat lst, st, sys_st;
 
 		if (!um_check_module_partition(ctx->path, parts[i]))
 			continue;
 		snprintf(pdir, sizeof(pdir), "%s/%s", ctx->path, parts[i]);
-		if (stat(pdir, &st) != 0)
+		if (lstat(pdir, &lst) != 0)
 			continue;
+		if (stat(pdir, &st) != 0 || !S_ISDIR(st.st_mode))
+			continue;
+		if (strcmp(parts[i], "system") != 0 && S_ISLNK(lst.st_mode)) {
+			snprintf(sys_sub, sizeof(sys_sub), "%s/system/%s", ctx->path, parts[i]);
+			if (stat(sys_sub, &sys_st) == 0 &&
+			    sys_st.st_dev == st.st_dev && sys_st.st_ino == st.st_ino)
+				continue;
+		}
 		int dup = 0;
 		for (int s = 0; s < nseen; s++) {
 			if (seen[s].dev == st.st_dev && seen[s].ino == st.st_ino) {
@@ -636,7 +638,7 @@ int um_walk_partitions(struct um_walk *ctx, const char *override_targets)
 			continue;
 		snprintf(ctx->path + ctx->root_len, sizeof(ctx->path) - ctx->root_len,
 			 "/%s", parts[i]);
-		int rc = walk_module_dir(ctx, AT_FDCWD, ctx->path, DT_UNKNOWN, NULL);
+		int rc = walk_module_dir(ctx, AT_FDCWD, ctx->path, DT_DIR, NULL);
 		ctx->path[ctx->root_len] = '\0';
 		if (rc) return rc;
 	}

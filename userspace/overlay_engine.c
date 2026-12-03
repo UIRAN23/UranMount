@@ -159,6 +159,18 @@ static void mark_dir_opaque_inplace(const char *dir)
 		lsetxattr(dir, "trusted.overlay.opaque", "y", 1, 0);
 }
 
+static int stage_tmpfs_mounted = 0;
+
+static void ensure_stage_tmpfs(void)
+{
+	if (stage_tmpfs_mounted)
+		return;
+	if (mkdir_p(UM_OVL_STAGE_ROOT, 0700) == 0) {
+		mount("tmpfs", UM_OVL_STAGE_ROOT, "tmpfs", 0, "mode=0700");
+		stage_tmpfs_mounted = 1;
+	}
+}
+
 static int stage_mirror_tree(const char *src, const char *dst, int is_system_root)
 {
 	struct stat dst_st;
@@ -166,6 +178,7 @@ static int stage_mirror_tree(const char *src, const char *dst, int is_system_roo
 	struct dirent *e;
 	int opq = 0;
 
+	ensure_stage_tmpfs();
 	if (lstat(src, &dst_st) != 0)
 		return -errno;
 	if (mkdir_p(dst, dst_st.st_mode & 07777 ? (dst_st.st_mode & 07777) : 0755) != 0)

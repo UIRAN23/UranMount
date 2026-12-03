@@ -106,19 +106,15 @@ int um_resolve_selinux_xattr(struct inode *v_inode, struct dentry *v_dentry,
 
 	/* 1. Try explicit/usable label on backing file first */
 	if (info->r_path.dentry) {
-		ssize_t n = um_vfs_getxattr(info->r_path.dentry,
-					    d_inode(info->r_path.dentry),
-					    "security.selinux",
-					    size ? buffer : NULL, size);
 		if (!READ_ONCE(um_selinux_mode))
-			return (int)n;
+			return (int)um_vfs_getxattr(info->r_path.dentry,
+						    d_inode(info->r_path.dentry),
+						    "security.selinux",
+						    size ? buffer : NULL, size);
 
 		len = um_read_dentry_selinux(info->r_path.dentry, sbuf, sizeof(sbuf));
-		if (len > 0) {
-			if (n >= 0 && size == 0)
-				return (int)n;
+		if (len > 0)
 			return um_copy_ctx_out(sbuf, (size_t)len, buffer, size);
-		}
 	} else if (!READ_ONCE(um_selinux_mode)) {
 		return -ENODATA;
 	}
