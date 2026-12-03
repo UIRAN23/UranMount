@@ -2,4 +2,4 @@
 
 ## v1.0.0-r1
 
-- Initial UranMount hybrid VFS + OverlayFS metamodule release.
+**Full Changelog**: https://github.com/UIRAN23/UranMount/commits/v1.0.0-r1
