@@ -1,0 +1,15 @@
+out/
+dist/
+*.ko
+*.o
+*.mod
+*.mod.c
+*.mod.o
+*.symvers
+*.order
+*.cmd
+.tmp_versions/
+__pycache__/
+*.pyc
+.vscode/
+.DS_Store

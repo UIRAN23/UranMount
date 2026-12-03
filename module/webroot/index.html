@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <title>UranMount</title>
+    <link rel="stylesheet" href="styles.css">
+    <script type="module" src="index.js"></script>
+</head>
+<body>
+    <div class="root-layout">
+        <div class="page-container">
+            <!-- HOME -->
+            <div id="view-home" class="view-content active">
+                <div class="header-row">
+                    <div class="header-title">UranMount</div>
+                    <button class="refresh-btn" id="btn-refresh-home" aria-label="Refresh">
+                        <md-icon>refresh</md-icon>
+                    </button>
+                </div>
+
+                <div class="hero-card" id="hero-card">
+                    <md-icon id="hero-icon" class="hero-icon">check_circle</md-icon>
+                    <div class="hero-text">
+                        <div class="hero-title-row">
+                            <h2 id="hero-title" data-i18n="status_checking">Checking...</h2>
+                            <span id="hero-badge" class="mode-badge">...</span>
+                        </div>
+                        <div class="hero-sub" id="hero-desc"></div>
+                    </div>
+                </div>
+
+                <div class="segment-group">
+                    <div class="segment-row">
+                        <div class="seg-icon"><md-icon>memory</md-icon></div>
+                        <div class="info-data">
+                            <span class="info-label" data-i18n="driver_label">Kernel VFS Driver</span>
+                            <span class="info-value" id="val-driver">...</span>
+                        </div>
+                    </div>
+                    <div class="segment-row">
+                        <div class="seg-icon"><md-icon>account_tree</md-icon></div>
+                        <div class="info-data">
+                            <span class="info-label" data-i18n="stats_rules_label">VFS Redirects</span>
+                            <span class="info-value" id="val-rules">...</span>
+                        </div>
+                    </div>
+                    <div class="segment-row">
+                        <div class="seg-icon"><md-icon>speed</md-icon></div>
+                        <div class="info-data">
+                            <span class="info-label" data-i18n="stats_hits_label">Telemetry</span>
+                            <span class="info-value" id="val-hits">...</span>
+                        </div>
+                    </div>
+                    <div class="segment-row">
+                        <div class="seg-icon"><md-icon>layers</md-icon></div>
+                        <div class="info-data">
+                            <span class="info-label" data-i18n="overlay_mounts_label">OverlayFS Mounts</span>
+                            <span class="info-value" id="val-overlay">...</span>
+                        </div>
+                    </div>
+                    <div class="segment-row">
+                        <div class="seg-icon"><md-icon>shield</md-icon></div>
+                        <div class="info-data">
+                            <span class="info-label" data-i18n="susfs_status_label">SusFS Auto-Hide</span>
+                            <span class="info-value" id="val-susfs">...</span>
+                        </div>
+                    </div>
+                    <div class="segment-row">
+                        <div class="seg-icon"><md-icon>tag</md-icon></div>
+                        <div class="info-data">
+                            <span class="info-label" data-i18n="module_version_label">Module Version</span>
+                            <span class="info-value" id="val-modver">...</span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="section-label" data-i18n="device_label">Device</div>
+                <div class="segment-group">
+                    <div class="segment-row">
+                        <div class="seg-icon"><md-icon>smartphone</md-icon></div>
+                        <div class="info-data">
+                            <span class="info-label" data-i18n="model_label">Model</span>
+                            <span class="info-value" id="val-model">...</span>
+                        </div>
+                    </div>
+                    <div class="segment-row">
+                        <div class="seg-icon"><md-icon>settings_suggest</md-icon></div>
+                        <div class="info-data">
+                            <span class="info-label" data-i18n="system_label">Android</span>
+                            <span class="info-value" id="val-android">...</span>
+                        </div>
+                    </div>
+                    <div class="segment-row">
+                        <div class="seg-icon"><md-icon>terminal</md-icon></div>
+                        <div class="info-data">
+                            <span class="info-label" data-i18n="kernel_label">Kernel</span>
+                            <span class="info-value" id="val-kernel">...</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- MODULES -->
+            <div id="view-modules" class="view-content">
+                <div class="header-row">
+                    <div class="header-title" data-i18n="nav_modules">Modules</div>
+                    <button class="refresh-btn" id="btn-refresh-mods" aria-label="Refresh">
+                        <md-icon>refresh</md-icon>
+                    </button>
+                </div>
+                <div class="search-box">
+                    <md-icon>search</md-icon>
+                    <input type="text" id="mod-search" data-i18n="search_modules" placeholder="Search modules...">
+                </div>
+                <div id="modules-list" class="list"></div>
+            </div>
+
+            <!-- EXCLUSIONS -->
+            <div id="view-exclusions" class="view-content">
+                <div class="header-row">
+                    <div class="header-title" data-i18n="nav_exclusions">Exclusions</div>
+                </div>
+                <div class="segment-group" style="margin-bottom: 12px;">
+                    <div class="segment-card setting-item">
+                        <div class="setting-text">
+                            <h3 data-i18n="block_isolated_uids">Block Isolated UIDs</h3>
+                            <p data-i18n="block_isolated_uids_desc">Bypass redirection for isolated UIDs.</p>
+                        </div>
+                        <label class="custom-switch">
+                            <input type="checkbox" id="sw-isolated">
+                            <span class="switch-track"><span class="switch-thumb"></span></span>
+                        </label>
+                    </div>
+                </div>
+                <div class="search-box">
+                    <md-icon>search</md-icon>
+                    <input type="text" id="app-search" data-i18n="search_apps" placeholder="Search apps...">
+                </div>
+                <div id="exclusions-list" class="list"></div>
+            </div>
+
+            <!-- SETTINGS -->
+            <div id="view-settings" class="view-content">
+                <div class="header-row">
+                    <div class="header-title" data-i18n="nav_settings">Settings</div>
+                </div>
+
+                <div class="section-label" data-i18n="appearance">Appearance</div>
+                <div class="segment-group">
+                    <div class="segment-card setting-item">
+                        <div class="setting-text">
+                            <h3 data-i18n="language">Language</h3>
+                            <p data-i18n="language_desc">Choose interface language.</p>
+                        </div>
+                        <select id="sel-lang" class="mode-select">
+                            <option value="auto" data-i18n="lang_auto">System (Auto)</option>
+                            <option value="ru">Русский</option>
+                            <option value="en">English</option>
+                        </select>
+                    </div>
+                    <div class="segment-card setting-item">
+                        <div class="setting-text">
+                            <h3 data-i18n="theme_mode">Theme</h3>
+                            <p data-i18n="theme_desc">System, Light, Dark, or AMOLED.</p>
+                        </div>
+                        <select id="sel-theme" class="mode-select">
+                            <option value="system" data-i18n="theme_system">System</option>
+                            <option value="light" data-i18n="theme_light">Light</option>
+                            <option value="dark" data-i18n="theme_dark">Dark</option>
+                            <option value="amoled" data-i18n="theme_amoled">AMOLED</option>
+                        </select>
+                    </div>
+                    <div class="segment-card setting-item">
+                        <div class="setting-text">
+                            <h3 data-i18n="material_you">Material You</h3>
+                            <p data-i18n="material_you_desc">Dynamic manager palette.</p>
+                        </div>
+                        <label class="custom-switch">
+                            <input type="checkbox" id="sw-matyou">
+                            <span class="switch-track"><span class="switch-thumb"></span></span>
+                        </label>
+                    </div>
+                </div>
+
+                <div class="section-label" data-i18n="engine_settings">Hybrid Engine</div>
+                <div class="segment-group">
+                    <div class="segment-card setting-item">
+                        <div class="setting-text">
+                            <h3 data-i18n="global_mode">Default Backend Mode</h3>
+                            <p data-i18n="global_mode_desc">VFS + OverlayFS fallback or OverlayFS only.</p>
+                        </div>
+                        <select id="sel-global-mode" class="mode-select">
+                            <option value="auto" data-i18n="global_auto">Auto (VFS + OVL)</option>
+                            <option value="overlay" data-i18n="global_overlay">OverlayFS Only</option>
+                        </select>
+                    </div>
+                    <div class="segment-card setting-item">
+                        <div class="setting-text">
+                            <h3 data-i18n="selinux_fallback">Kernel SELinux Fallback</h3>
+                            <p data-i18n="selinux_fallback_desc">Inherit partition contexts.</p>
+                        </div>
+                        <label class="custom-switch">
+                            <input type="checkbox" id="sw-selinux">
+                            <span class="switch-track"><span class="switch-thumb"></span></span>
+                        </label>
+                    </div>
+                    <div class="segment-card setting-item">
+                        <div class="setting-text">
+                            <h3 data-i18n="susfs_hide">Hide uranmount via SusFS</h3>
+                            <p data-i18n="susfs_hide_desc">Hide from /proc/modules.</p>
+                        </div>
+                        <label class="custom-switch">
+                            <input type="checkbox" id="sw-susfs">
+                            <span class="switch-track"><span class="switch-thumb"></span></span>
+                        </label>
+                    </div>
+                    <div class="segment-card setting-item">
+                        <div class="setting-text">
+                            <h3 data-i18n="safe_mode">Safe Mode</h3>
+                            <p data-i18n="safe_mode_desc">Skip mounting on next boot.</p>
+                        </div>
+                        <label class="custom-switch">
+                            <input type="checkbox" id="sw-safemode">
+                            <span class="switch-track"><span class="switch-thumb"></span></span>
+                        </label>
+                    </div>
+                </div>
+
+                <div class="section-label" data-i18n="actions_label">Diagnostics & Actions</div>
+                <div class="btn-row">
+                    <button class="tonal-btn" id="btn-view-rules" data-i18n="view_rules">View Active VFS Rules</button>
+                    <button class="tonal-btn" id="btn-rerun-mount" data-i18n="rerun_mount">Re-run Mount-All</button>
+                    <button class="tonal-btn danger" id="btn-clear-rules" data-i18n="clear_rules">Clear Active VFS Rules</button>
+                </div>
+            </div>
+        </div>
+
+        <nav class="bottom-nav">
+            <button class="nav-item active" data-target="view-home">
+                <div class="nav-pill"><md-icon>home</md-icon></div>
+                <span data-i18n="nav_home">Home</span>
+            </button>
+            <button class="nav-item" data-target="view-modules">
+                <div class="nav-pill"><md-icon>extension</md-icon></div>
+                <span data-i18n="nav_modules">Modules</span>
+            </button>
+            <button class="nav-item" data-target="view-exclusions">
+                <div class="nav-pill"><md-icon>visibility_off</md-icon></div>
+                <span data-i18n="nav_exclusions">Exclusions</span>
+            </button>
+            <button class="nav-item" data-target="view-settings">
+                <div class="nav-pill"><md-icon>settings</md-icon></div>
+                <span data-i18n="nav_settings">Settings</span>
+            </button>
+        </nav>
+    </div>
+
+    <div class="modal-overlay" id="rules-modal">
+        <div class="modal-card">
+            <div class="modal-head" data-i18n="view_rules">Active VFS Rules</div>
+            <div class="modal-body" id="rules-modal-body"></div>
+            <div class="modal-actions">
+                <button class="tonal-btn" id="btn-copy-rules" data-i18n="copy">Copy</button>
+                <button class="tonal-btn" id="btn-close-rules" data-i18n="close">Close</button>
+            </div>
+        </div>
+    </div>
+</body>
+</html>

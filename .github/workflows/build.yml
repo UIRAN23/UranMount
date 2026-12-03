@@ -1,0 +1,237 @@
+name: Build UranMount
+run-name: "UranMount / ${{ inputs.kernel || 'universal' }}${{ inputs.publish_release && ' (release)' || '' }}"
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'update.json']
+  workflow_dispatch:
+    inputs:
+      kernel:
+        description: Universal ZIP or single KMI
+        type: choice
+        default: universal
+        options:
+          - universal
+          - android12-5.10
+          - android13-5.10
+          - android13-5.15
+          - android14-5.15
+          - android14-6.1
+          - android15-6.6
+          - android16-6.12
+          - android17-6.18
+      publish_release:
+        description: Publish GitHub Release
+        type: boolean
+        default: false
+      release_tag:
+        description: Custom release tag (optional)
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.meta.outputs.commit }}
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      is_release: ${{ steps.meta.outputs.is_release }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Compute build metadata
+        id: meta
+        env:
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 build.py --resolve
+
+  build-ko:
+    needs: prepare
+    name: Build ${{ matrix.kmi }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi: ${{ fromJSON((inputs.kernel == 'universal' || inputs.kernel == '') && '["android12-5.10","android13-5.10","android13-5.15","android14-5.15","android14-6.1","android15-6.6","android16-6.12","android17-6.18"]' || format('["{0}"]', inputs.kernel)) }}
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20260828
+      options: --privileged
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+      - name: Compile uranmount.ko
+        env:
+          KMI: ${{ matrix.kmi }}
+          SOURCE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -eu
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test -f "$KDIR/Makefile"
+          make -C "$KDIR" M="$PWD/kernel" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 \
+            URANMOUNT_BUILD_VERSION="$SOURCE_VERSION" modules -j"$(nproc)"
+          llvm-strip --strip-debug kernel/uranmount.ko
+          mkdir -p out/ko
+          cp kernel/uranmount.ko "out/ko/UranMount-$SOURCE_VERSION-$KMI.ko"
+      - name: Verify .ko ELF and .modinfo
+        env:
+          KMI: ${{ matrix.kmi }}
+          SOURCE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -eu
+          ko="out/ko/UranMount-$SOURCE_VERSION-$KMI.ko"
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          "$PY" build.py --verify-ko "$ko" --kmi "$KMI" --expected-version "$SOURCE_VERSION"
+      - name: Set up uploader
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Get artifact client
+        run: npm install --prefix "$RUNNER_TEMP/artifact-client" --no-audit --no-fund --no-package-lock --ignore-scripts @actions/artifact@6.3.1
+      - name: Upload .ko artifact
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = await import('node:fs');
+            const path = await import('node:path');
+            const {pathToFileURL} = await import('node:url');
+            const library = path.join(process.env.RUNNER_TEMP, 'artifact-client/node_modules/@actions/artifact/lib/artifact.js');
+            const {DefaultArtifactClient} = await import(pathToFileURL(library).href);
+            const client = new DefaultArtifactClient();
+            const root = path.resolve('out/ko');
+            for (const name of fs.readdirSync(root)) {
+              await client.uploadArtifact(name, [path.join(root, name)], root, {skipArchive: true});
+            }
+
+  package:
+    name: Package UranMount ZIP
+    needs: [prepare, build-ko]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+      - name: Compile freestanding lkm_loader
+        run: |
+          set -eu
+          if ! command -v ld.lld >/dev/null 2>&1 || ! command -v llvm-strip >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y lld llvm clang
+          fi
+          clang --target=aarch64-linux-gnu -O2 \
+            -nostdlib -static-pie -fno-stack-protector -fno-builtin \
+            -mno-outline-atomics -fuse-ld=lld -Wl,-e,_start -Wl,-z,max-page-size=16384 \
+            -o /tmp/lkm_loader userspace/lkm_loader.c
+          if readelf -r /tmp/lkm_loader | grep -q 'R_AARCH64_'; then
+            echo "Unexpected dynamic relocation in lkm_loader" >&2
+            readelf -r /tmp/lkm_loader
+            exit 1
+          fi
+      - name: Compile static uranmount CLI
+        run: |
+          set -eu
+          zig cc -target aarch64-linux-musl -Oz -static -flto \
+            -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables \
+            -Wl,--gc-sections,-z,max-page-size=16384 \
+            userspace/uranmount_cli.c userspace/vfs_conf.c userspace/overlay_engine.c \
+            -o /tmp/uranmount
+          llvm-strip -s /tmp/uranmount
+          ls -lh /tmp/uranmount /tmp/lkm_loader
+          file /tmp/uranmount /tmp/lkm_loader
+      - name: Download .ko artifacts and build ZIP
+        id: pkg
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KERNEL: ${{ inputs.kernel || 'universal' }}
+          SOURCE_VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+        run: |
+          set -eu
+          python3 build.py --package \
+            --cli /tmp/uranmount \
+            --loader /tmp/lkm_loader \
+            --ko-dir out/ko \
+            --download-run "$GITHUB_RUN_ID" \
+            --kernel "$KERNEL" \
+            --expected-version "$SOURCE_VERSION" \
+            --version-code "$VERSION_CODE" \
+            --output dist
+      - name: Set up uploader
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Get artifact client
+        run: npm install --prefix "$RUNNER_TEMP/artifact-client" --no-audit --no-fund --no-package-lock --ignore-scripts @actions/artifact@6.3.1
+      - name: Upload ZIP artifact
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const path = await import('node:path');
+            const {pathToFileURL} = await import('node:url');
+            const library = path.join(process.env.RUNNER_TEMP, 'artifact-client/node_modules/@actions/artifact/lib/artifact.js');
+            const {DefaultArtifactClient} = await import(pathToFileURL(library).href);
+            const client = new DefaultArtifactClient();
+            const zipName = '${{ steps.pkg.outputs.zip_name }}';
+            const distDir = path.resolve('dist');
+            const {id} = await client.uploadArtifact(zipName, [path.join(distDir, zipName)], distDir, {skipArchive: true});
+            const url = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}/artifacts/${id}`;
+            await core.summary.addRaw(`- Download ZIP: [${zipName}](${url})\n`).write();
+      - name: Publish GitHub Release
+        if: ${{ needs.prepare.outputs.is_release == 'true' }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          target_commitish: ${{ needs.prepare.outputs.commit }}
+          name: UranMount ${{ needs.prepare.outputs.tag }}
+          generate_release_notes: true
+          files: dist/*
+      - name: Update update.json and changelog.md
+        if: ${{ needs.prepare.outputs.is_release == 'true' && (inputs.kernel == 'universal' || inputs.kernel == '') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+          ZIP_NAME: ${{ steps.pkg.outputs.zip_name }}
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git checkout -B main origin/main
+          notes_file="/tmp/release_notes.md"
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG}" --jq '.body // ""' > "$notes_file" || true
+          python3 build.py --write-update-json update.json \
+            --tag "$RELEASE_TAG" \
+            --version-code "$VERSION_CODE" \
+            --zip-name "$ZIP_NAME" \
+            --write-changelog changelog.md \
+            --changelog-notes "$notes_file"
+          git add update.json changelog.md
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update update.json and changelog.md for ${RELEASE_TAG}"
+            git push origin main
+          fi
