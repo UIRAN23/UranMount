@@ -94,6 +94,7 @@ def inspect_elf(data):
         ]
     return {
         "elf_type": header[1],
+        "sections": list(named.keys()),
         "modinfo": modinfo,
         "kcfi_symbols": sum(name.startswith("__kcfi_typeid_") for name in symbols),
         "module_symbols": symbols,
@@ -107,6 +108,11 @@ def check_ko(kernel_bytes, kmi, expected_version=None):
         v.startswith(f"vermagic={series}.") for v in module["modinfo"]
     ):
         raise ValueError(f"Kernel module does not match AArch64 kernel {series} ET_REL")
+    if ".BTF" in module["sections"]:
+        raise ValueError("Kernel module still contains .BTF section")
+    for forbidden in ("page_pinner_put_page", "__page_pinner_put_page"):
+        if forbidden in module["module_symbols"]:
+            raise ValueError(f"Kernel module references unavailable symbol {forbidden}")
     if not module["kcfi_symbols"] and not any(
         name.startswith("__cfi_") for name in module["module_symbols"]
     ):

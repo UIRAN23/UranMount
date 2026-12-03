@@ -24,6 +24,10 @@ if "$UM_BIN" version >/dev/null 2>&1; then
     else
         "$UM_BIN" selinux on >/dev/null 2>&1 || true
     fi
+
+    if [ -f "$UM_DATA/dump_rules" ]; then
+        dump_all_rules_logcat "at boot" >/dev/null 2>&1 || true
+    fi
 fi
 
 susfs_hide_self

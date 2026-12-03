@@ -5,6 +5,7 @@ UM_DATA="/data/adb/uranmount"
 UM_BIN="$MODDIR/bin/uranmount"
 LOADER="$UM_BIN"
 BOOT_SEMAPHORE="$UM_DATA/.booting"
+LKM_LOG="$UM_DATA/lkm_load.log"
 PROP_FILE="$MODDIR/module.prop"
 BASE_DESC="Hybrid VFS + OverlayFS Metamodule powered by UranMount Kernel Engine."
 
@@ -44,7 +45,7 @@ cfg_get() {
 susfs_hide_self() {
     [ -e /proc/susfs_hide_modules ] || return 0
     [ "$(cfg_get susfs_hide)" = "0" ] && return 0
-    echo "uranmount" > /proc/susfs_hide_modules 2>/dev/null || true
+    printf 'add uranmount\n' > /proc/susfs_hide_modules 2>/dev/null || true
 }
 
 bootloop_check() {
@@ -76,39 +77,85 @@ bootloop_check() {
     return 0
 }
 
-load_ko() {
-    local ko_path="$1" out="" root_cmd=""
-    [ -f "$ko_path" ] || return 1
-
-    if command -v ksud >/dev/null 2>&1 && ksud -h 2>&1 | grep -qE '(^|[[:space:]])insmod([[:space:]]|$)'; then
-        root_cmd="ksud"
-    elif command -v apd >/dev/null 2>&1 && apd -h 2>&1 | grep -qE '(^|[[:space:]])insmod([[:space:]]|$)'; then
-        root_cmd="apd"
-    fi
-
-    if [ -n "$root_cmd" ]; then
-        out=$("$root_cmd" insmod "$ko_path" 2>&1)
-        if "$UM_BIN" version >/dev/null 2>&1; then
+_find_root_insmod_cmd() {
+    local cand=""
+    for cand in /data/adb/ksud /data/adb/ksu/bin/ksud "$(command -v ksud 2>/dev/null)" \
+                /data/adb/apd /data/adb/ap/bin/apd "$(command -v apd 2>/dev/null)"; do
+        [ -n "$cand" ] && [ -x "$cand" ] || continue
+        if "$cand" -h 2>&1 | grep -qE '(^|[[:space:]])insmod([[:space:]]|$)'; then
+            echo "$cand"
             return 0
         fi
-        klogwarn "$root_cmd insmod failed ($out), trying lkm_loader"
-        rmmod uranmount 2>/dev/null || true
+    done
+    return 1
+}
+
+_log_lkm_init() {
+    mkdir -p "$UM_DATA" 2>/dev/null || true
+    {
+        echo "=== UranMount LKM Load ($(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo boot)) ==="
+        echo "kernel: $(uname -r 2>/dev/null)"
+        echo "phase: ${1:-boot}"
+    } > "$LKM_LOG" 2>/dev/null || true
+}
+
+_log_lkm_append() {
+    printf '%s\n' "$*" >> "$LKM_LOG" 2>/dev/null || true
+}
+
+load_ko() {
+    local ko_path="$1" out="" rc=1 root_cmd=""
+    [ -f "$ko_path" ] || {
+        _log_lkm_append "error: missing $ko_path"
+        return 1
+    }
+    _log_lkm_append "module: $ko_path"
+
+    if root_cmd=$(_find_root_insmod_cmd); then
+        out=$("$root_cmd" insmod "$ko_path" 2>&1)
+        rc=$?
+        _log_lkm_append "try $root_cmd insmod (rc=$rc): ${out:-ok}"
+        if "$UM_BIN" version >/dev/null 2>&1; then
+            _log_lkm_append "status: active via $root_cmd ($("$UM_BIN" version 2>/dev/null))"
+            return 0
+        fi
+        case "$out" in
+            *"File exists"*) ;;
+            *) rmmod uranmount 2>/dev/null || true ;;
+        esac
+        klogwarn "$root_cmd insmod failed, trying lkm_loader"
     fi
 
     if [ -x "$MODDIR/lkm/lkm_loader" ]; then
         out=$("$MODDIR/lkm/lkm_loader" "$ko_path" 2>&1)
+        rc=$?
+        _log_lkm_append "try lkm_loader (rc=$rc): ${out:-ok}"
         if "$UM_BIN" version >/dev/null 2>&1; then
+            _log_lkm_append "status: active via lkm_loader ($("$UM_BIN" version 2>/dev/null))"
             return 0
         fi
-        klogerr "lkm_loader failed: $out"
+        klogerr "lkm_loader failed (rc=$rc): $out"
     fi
 
+    if [ -x /system/bin/insmod ]; then
+        out=$(/system/bin/insmod "$ko_path" 2>&1)
+        rc=$?
+        _log_lkm_append "try /system/bin/insmod (rc=$rc): ${out:-ok}"
+        if "$UM_BIN" version >/dev/null 2>&1; then
+            _log_lkm_append "status: active via insmod ($("$UM_BIN" version 2>/dev/null))"
+            return 0
+        fi
+    fi
+
+    _log_lkm_append "status: unavailable (falling back to OverlayFS ext4 image)"
     return 1
 }
 
 ensure_lkm_loaded() {
     [ -d "$UM_DATA" ] || mkdir -p "$UM_DATA"
     if [ -f "$UM_DATA/vfs_disabled" ] || [ "$(cfg_get default_mode)" = "overlay" ]; then
+        _log_lkm_init "boot"
+        _log_lkm_append "skipped: vfs disabled or default_mode=overlay"
         return 1
     fi
 
@@ -123,6 +170,7 @@ ensure_lkm_loaded() {
         return 0
     fi
 
+    _log_lkm_init "boot"
     if load_ko "$MODDIR/lkm/uranmount.ko"; then
         klog "VFS LKM loaded successfully"
         susfs_hide_self
@@ -130,7 +178,27 @@ ensure_lkm_loaded() {
         return 0
     fi
 
-    klogwarn "VFS LKM unavailable; OverlayFS fallback remains active"
+    klogwarn "VFS LKM unavailable; OverlayFS .img fallback active"
     _lock_release
     return 1
+}
+
+dump_all_rules_logcat() {
+    log -t uranmount -p i "rules dump started (triggered $*)"
+    "$UM_BIN" rule list 2>&1 | {
+        buf=""
+        n=0
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            if [ -n "$buf" ] && [ $(( ${#buf} + ${#line} + 3 )) -gt 900 ]; then
+                log -t uranmount -p i "$buf"
+                buf="$line"
+            else
+                buf="${buf:+$buf ; }$line"
+            fi
+            n=$((n + 1))
+        done
+        [ -n "$buf" ] && log -t uranmount -p i "$buf"
+        log -t uranmount -p i "rules dump end (total $n rules)"
+    }
 }

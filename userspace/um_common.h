@@ -7,16 +7,20 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <linux/loop.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
+#include <sys/wait.h>
 #include <sys/xattr.h>
 #include <unistd.h>
 
@@ -33,10 +37,14 @@
 #define NAME_MAX 255
 #endif
 
-#define UM_MODULES_DIR "/data/adb/modules"
-#define UM_DATA_DIR    "/data/adb/uranmount"
-#define UM_CONFIG_FILE "/data/adb/uranmount/config.prop"
+#define UM_MODULES_DIR  "/data/adb/modules"
+#define UM_DATA_DIR     "/data/adb/uranmount"
+#define UM_CONFIG_FILE  "/data/adb/uranmount/config.prop"
 #define UM_RUNTIME_FILE "/data/adb/uranmount/runtime.json"
+#define UM_OVL_IMG_PATH "/data/adb/uranmount/modules.img"
+#define UM_OVL_SIG_PATH "/data/adb/uranmount/modules.img.sig"
+#define UM_OVL_IMG_MNT  "/dev/.uranmount_img"
+#define UM_OVL_STAGE_ROOT "/dev/.uranmount_ovl"
 
 enum um_cli_action {
 	ACTION_NONE = 0,
@@ -60,6 +68,7 @@ enum um_cli_action {
 	ACTION_STATUS,
 	ACTION_SELINUX,
 	ACTION_CONFIG,
+	ACTION_IMG,
 };
 
 enum um_backend_mode {
@@ -67,6 +76,7 @@ enum um_backend_mode {
 	MODE_VFS,
 	MODE_OVERLAY,
 	MODE_SKIP,
+	MODE_NONE,
 };
 
 struct um_args {
@@ -133,6 +143,7 @@ struct um_walk {
 	int module_index;
 	size_t root_len;
 	int has_injectable;
+	int entry_count;
 	int error;
 	char path[PATH_MAX];
 };
@@ -151,6 +162,9 @@ int um_queue_rule(struct um_payload *p, const struct um_args *args, unsigned int
 int um_resolve_path(char *base, char *end, const char *cwd, const char *rel, int lexical);
 void um_json_escape_fp(FILE *fp, const char *s, size_t len);
 int um_read_prop_value(const char *prop_path, const char *key, char *out, size_t out_sz);
+int um_mkdir_p(const char *path, mode_t mode);
+int um_is_separate_system_partition(const char *name);
+int um_dir_has_injectable_entry(const char *dir);
 
 /* Config helpers */
 void um_load_global_cfg(struct um_global_cfg *cfg);
@@ -163,15 +177,32 @@ const char *um_mode_name(enum um_backend_mode m);
 int um_collect_partitions(char parts[][64], int max_parts, const char *override_targets);
 int um_check_module_partition(const char *mod_path, const char *part_name);
 int um_walk_partitions(struct um_walk *ctx, const char *override_targets);
+int um_count_module_injectable(const char *mod_path);
 int um_load_module_vfs(const char *mod_path, const char *targets);
 int um_unload_module_vfs(const char *mod_path, const char *targets);
 
 /* vfs_conf.c */
+int um_vfs_conf_exists(const char *mod_path);
+int um_vfs_conf_count_entries(const char *mod_path);
 int um_vfs_conf_apply(struct um_payload *payload, const char *mod_path, int is_load);
+int um_vfs_conf_stage_to_dir(const char *mod_path, const char *img_mod_root,
+			     uint64_t *bytes_out, uint64_t *entries_out,
+			     uint64_t *sig_hash);
 
 /* overlay_engine.c */
+int um_overlay_copy_with_meta(const char *src, const char *dst, const struct stat *st,
+			      const char *stock_vpath);
+void um_overlay_apply_selinux_ctx(const char *dst, const char *src, const char *stock_vpath);
 int um_overlay_mount_modules(const char *mod_ids[], int mod_count,
 			     const char *vfs_ids[], int vfs_count,
 			     int vfs_ready, const char *fallback_reason);
+int um_overlay_rebuild_img_for_modules(const char *mod_ids[], int mod_count,
+				       const char *vfs_ids[], int vfs_count,
+				       int vfs_ready, const char *fallback_reason,
+				       uint64_t *out_img_bytes);
+void um_read_runtime_info(int *vfs_ready, char ovl_mods[][256], int *novl,
+			  char *ovl_storage, size_t storage_sz,
+			  unsigned long long *img_bytes,
+			  char *fallback_reason, size_t fb_sz);
 
 #endif /* _UM_COMMON_H */

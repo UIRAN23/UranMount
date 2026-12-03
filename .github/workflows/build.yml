@@ -84,9 +84,16 @@ jobs:
           set -eu
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           test -f "$KDIR/Makefile"
+          for MM in /opt/ddk/src/*/include/linux/mm.h /opt/ddk/kdir/*/include/linux/mm.h; do
+            [ -f "$MM" ] || continue
+            if grep -q '^#include <linux/page_pinner.h>' "$MM"; then
+              sed -i 's|^#include <linux/page_pinner.h>|/* UranMount CI: page_pinner disabled */|' "$MM"
+              sed -i 's|^\tpage_pinner_put_page(page);|\t/* UranMount CI: page_pinner disabled */|' "$MM"
+            fi
+          done
           make -C "$KDIR" M="$PWD/kernel" ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 \
             URANMOUNT_BUILD_VERSION="$SOURCE_VERSION" modules -j"$(nproc)"
-          llvm-strip --strip-debug kernel/uranmount.ko
+          llvm-strip --strip-unneeded -R .BTF kernel/uranmount.ko
           mkdir -p out/ko
           cp kernel/uranmount.ko "out/ko/UranMount-$SOURCE_VERSION-$KMI.ko"
       - name: Verify .ko ELF and .modinfo
@@ -135,24 +142,17 @@ jobs:
         uses: mlugg/setup-zig@v2
         with:
           version: 0.14.0
-      - name: Compile freestanding lkm_loader
+      - name: Compile static lkm_loader and uranmount CLI
         run: |
           set -eu
-          if ! command -v ld.lld >/dev/null 2>&1 || ! command -v llvm-strip >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y lld llvm clang
+          if ! command -v llvm-strip >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y llvm
           fi
-          clang --target=aarch64-linux-gnu -O2 \
-            -nostdlib -static-pie -fno-stack-protector -fno-builtin \
-            -mno-outline-atomics -fuse-ld=lld -Wl,-e,_start -Wl,-z,max-page-size=16384 \
-            -o /tmp/lkm_loader userspace/lkm_loader.c
-          if readelf -r /tmp/lkm_loader | grep -q 'R_AARCH64_'; then
-            echo "Unexpected dynamic relocation in lkm_loader" >&2
-            readelf -r /tmp/lkm_loader
-            exit 1
-          fi
-      - name: Compile static uranmount CLI
-        run: |
-          set -eu
+          zig cc -target aarch64-linux-musl -Oz -static -flto \
+            -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables \
+            -Wl,--gc-sections,-z,max-page-size=16384 \
+            userspace/lkm_loader.c -o /tmp/lkm_loader
+          llvm-strip -s /tmp/lkm_loader
           zig cc -target aarch64-linux-musl -Oz -static -flto \
             -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables \
             -Wl,--gc-sections,-z,max-page-size=16384 \

@@ -237,6 +237,7 @@ const char *um_mode_name(enum um_backend_mode m)
 	case MODE_VFS:     return "vfs";
 	case MODE_OVERLAY: return "overlay";
 	case MODE_SKIP:    return "skip";
+	case MODE_NONE:    return "none";
 	default:           return "auto";
 	}
 }
@@ -595,6 +596,128 @@ done:
 	return rc;
 }
 
+int um_dir_has_injectable_entry(const char *dir)
+{
+	DIR *d;
+	struct dirent *e;
+	char xval;
+
+	if (lgetxattr(dir, "trusted.overlay.opaque", &xval, 1) == 1 && xval == 'y')
+		return 1;
+	d = opendir(dir);
+	if (!d)
+		return 0;
+	while ((e = readdir(d))) {
+		char sub[PATH_MAX];
+		struct stat st;
+
+		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+			continue;
+		if (!strcmp(e->d_name, ".replace") || !strcmp(e->d_name, ".remove") ||
+		    !strcmp(e->d_name, ".wh..wh..opq") ||
+		    (!strncmp(e->d_name, ".wh.", 4) && e->d_name[4])) {
+			closedir(d);
+			return 1;
+		}
+		if (snprintf(sub, sizeof(sub), "%s/%s", dir, e->d_name) >= (int)sizeof(sub))
+			continue;
+		if (lstat(sub, &st) != 0)
+			continue;
+		if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode) || S_ISCHR(st.st_mode)) {
+			closedir(d);
+			return 1;
+		}
+		if (S_ISDIR(st.st_mode) && um_dir_has_injectable_entry(sub)) {
+			closedir(d);
+			return 1;
+		}
+	}
+	closedir(d);
+	return 0;
+}
+
+static int count_injectable_dir(const char *dir, int is_sys_root)
+{
+	DIR *d = opendir(dir);
+	struct dirent *e;
+	int cnt = 0;
+
+	if (!d)
+		return 0;
+	while ((e = readdir(d))) {
+		char sub[PATH_MAX];
+		struct stat st;
+
+		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+			continue;
+		if (!strcmp(e->d_name, ".replace") || !strcmp(e->d_name, ".remove") ||
+		    !strcmp(e->d_name, ".wh..wh..opq")) {
+			cnt++;
+			continue;
+		}
+		if (is_sys_root && um_is_separate_system_partition(e->d_name))
+			continue;
+		if (!strncmp(e->d_name, ".wh.", 4) && e->d_name[4]) {
+			cnt++;
+			continue;
+		}
+		if (snprintf(sub, sizeof(sub), "%s/%s", dir, e->d_name) >= (int)sizeof(sub))
+			continue;
+		if (lstat(sub, &st) != 0)
+			continue;
+		if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode) || S_ISCHR(st.st_mode))
+			cnt++;
+		else if (S_ISDIR(st.st_mode))
+			cnt += count_injectable_dir(sub, 0);
+	}
+	closedir(d);
+	return cnt;
+}
+
+int um_count_module_injectable(const char *mod_path)
+{
+	char parts[64][64];
+	int nparts = um_collect_partitions(parts, 64, NULL);
+	struct { dev_t dev; ino_t ino; } seen[64];
+	int nseen = 0, total = 0;
+
+	for (int i = 0; i < nparts; i++) {
+		char pdir[PATH_MAX], sys_sub[PATH_MAX];
+		struct stat lst, st, sys_st;
+		int is_sys = !strcmp(parts[i], "system");
+
+		if (!um_check_module_partition(mod_path, parts[i]))
+			continue;
+		snprintf(pdir, sizeof(pdir), "%s/%s", mod_path, parts[i]);
+		if (lstat(pdir, &lst) != 0 || stat(pdir, &st) != 0 || !S_ISDIR(st.st_mode))
+			continue;
+		if (!is_sys && S_ISLNK(lst.st_mode)) {
+			snprintf(sys_sub, sizeof(sys_sub), "%s/system/%s", mod_path, parts[i]);
+			if (stat(sys_sub, &sys_st) == 0 &&
+			    sys_st.st_dev == st.st_dev && sys_st.st_ino == st.st_ino)
+				continue;
+		}
+		int dup = 0;
+		for (int s = 0; s < nseen; s++) {
+			if (seen[s].dev == st.st_dev && seen[s].ino == st.st_ino) { dup = 1; break; }
+		}
+		if (dup) continue;
+		if (nseen < 64) {
+			seen[nseen].dev = st.st_dev;
+			seen[nseen].ino = st.st_ino;
+			nseen++;
+		}
+		if (is_sys) {
+			/* Include separate system/<part> entries in total count */
+			total += count_injectable_dir(pdir, 0);
+		} else {
+			total += count_injectable_dir(pdir, 0);
+		}
+	}
+	total += um_vfs_conf_count_entries(mod_path);
+	return total;
+}
+
 int um_walk_partitions(struct um_walk *ctx, const char *override_targets)
 {
 	char parts[64][64];
@@ -632,6 +755,9 @@ int um_walk_partitions(struct um_walk *ctx, const char *override_targets)
 			seen[nseen].ino = st.st_ino;
 			nseen++;
 		}
+
+		if (!um_dir_has_injectable_entry(pdir))
+			continue;
 
 		ctx->has_injectable = 1;
 		if (!ctx->payload && !ctx->catalog)
@@ -713,42 +839,12 @@ static int mod_in_list(const char *mod_id, const char *list)
 	return 0;
 }
 
-static void read_runtime_lists(int *vfs_ready, char ovl_mods[][256], int *novl)
+static int is_metamodule_prop(const char *prop_path)
 {
-	FILE *fp = fopen(UM_RUNTIME_FILE, "r");
-	char buf[16384];
-	size_t n;
-
-	*vfs_ready = 0;
-	*novl = 0;
-	if (!fp) return;
-	n = fread(buf, 1, sizeof(buf) - 1, fp);
-	fclose(fp);
-	buf[n] = '\0';
-
-	if (strstr(buf, "\"vfs_ready\": true"))
-		*vfs_ready = 1;
-	const char *p = strstr(buf, "\"overlay_modules\":");
-	if (p) {
-		p = strchr(p, '[');
-		const char *end = p ? strchr(p, ']') : NULL;
-		if (p && end) {
-			while (p < end && *novl < 128) {
-				const char *q1 = memchr(p, '"', (size_t)(end - p));
-				if (!q1) break;
-				q1++;
-				const char *q2 = memchr(q1, '"', (size_t)(end - q1));
-				if (!q2) break;
-				size_t l = (size_t)(q2 - q1);
-				if (l > 0 && l < 256) {
-					memcpy(ovl_mods[*novl], q1, l);
-					ovl_mods[*novl][l] = '\0';
-					(*novl)++;
-				}
-				p = q2 + 1;
-			}
-		}
-	}
+	char val[32];
+	if (um_read_prop_value(prop_path, "metamodule", val, sizeof(val)) != 0)
+		return 0;
+	return !strcasecmp(val, "true") || !strcmp(val, "1");
 }
 
 static int cmd_module_list(struct um_workspace *ws, struct um_args *args)
@@ -763,7 +859,7 @@ static int cmd_module_list(struct um_workspace *ws, struct um_args *args)
 
 	if (!d) return 1;
 	um_load_global_cfg(&gcfg);
-	read_runtime_lists(&rt_vfs, ovl_mods, &novl);
+	um_read_runtime_info(&rt_vfs, ovl_mods, &novl, NULL, 0, NULL, NULL, 0);
 
 	ws->payload.magic = UM_MAGIC_SIG;
 	ws->payload.cmd = UM_CMD_GET_VERSION;
@@ -789,6 +885,8 @@ static int cmd_module_list(struct um_workspace *ws, struct um_args *args)
 		if (stat(mod_path, &st) != 0 || !S_ISDIR(st.st_mode))
 			continue;
 		snprintf(prop_path, sizeof(prop_path), "%s/module.prop", mod_path);
+		if (is_metamodule_prop(prop_path))
+			continue;
 		if (um_read_prop_value(prop_path, "name", name, sizeof(name)) != 0)
 			snprintf(name, sizeof(name), "%s", mod_id);
 		if (!realpath(mod_path, ctx.path)) continue;
@@ -796,6 +894,8 @@ static int cmd_module_list(struct um_workspace *ws, struct um_args *args)
 
 		snprintf(flag_p, sizeof(flag_p), "%s/disable", mod_path);
 		int disable = access(flag_p, F_OK) == 0;
+		snprintf(flag_p, sizeof(flag_p), "%s/remove", mod_path);
+		if (access(flag_p, F_OK) == 0) disable = 1;
 		snprintf(flag_p, sizeof(flag_p), "%s/skip_mount", mod_path);
 		int skip = access(flag_p, F_OK) == 0;
 
@@ -803,20 +903,27 @@ static int cmd_module_list(struct um_workspace *ws, struct um_args *args)
 		int idx = catalog_add_mod(&cat, mod_id, name, ctx.path, disable, skip, cfg_m);
 		if (idx < 0) break;
 		um_walk_partitions(&ctx, args->mod_targets);
+		if (!ctx.has_injectable && um_vfs_conf_exists(ctx.path))
+			ctx.has_injectable = 1;
 		cat.mods[idx].has_injectable = ctx.has_injectable;
 
-		if (disable || skip || cfg_m == MODE_SKIP) {
+		if (!ctx.has_injectable) {
+			cat.mods[idx].eff_mode = MODE_NONE;
+		} else if (disable || skip || cfg_m == MODE_SKIP) {
 			cat.mods[idx].eff_mode = MODE_SKIP;
 		} else {
 			int in_ovl = 0;
 			for (int k = 0; k < novl; k++) {
 				if (!strcmp(ovl_mods[k], mod_id)) { in_ovl = 1; break; }
 			}
-			if (in_ovl) cat.mods[idx].eff_mode = MODE_OVERLAY;
-			else if (cfg_m == MODE_OVERLAY || (cfg_m == MODE_AUTO && gcfg.default_mode == MODE_OVERLAY))
+			if (in_ovl) {
 				cat.mods[idx].eff_mode = MODE_OVERLAY;
-			else
+				cat.mods[idx].count = um_count_module_injectable(ctx.path);
+			} else if (cfg_m == MODE_OVERLAY || (cfg_m == MODE_AUTO && gcfg.default_mode == MODE_OVERLAY)) {
+				cat.mods[idx].eff_mode = MODE_OVERLAY;
+			} else {
 				cat.mods[idx].eff_mode = live_vfs ? MODE_VFS : MODE_OVERLAY;
+			}
 		}
 	}
 	closedir(d);
@@ -835,7 +942,7 @@ static int cmd_module_list(struct um_workspace *ws, struct um_args *args)
 					break;
 				}
 				if ((h->flags & UM_FLAG_SYMLINK) && v) {
-					/* symlink targets don't start with /data/adb/modules, still count rule existence */
+					/* symlink rules are tracked separately */
 				}
 			}
 		}
@@ -865,16 +972,73 @@ static int cmd_module_list(struct um_workspace *ws, struct um_args *args)
 	return 0;
 }
 
+static int collect_active_modules(struct um_global_cfg *gcfg, int vfs_ready,
+				  const char *vfs_cand[], int *nvfs,
+				  const char *ovl_cand[], int *novl)
+{
+	DIR *d = opendir(UM_MODULES_DIR);
+	struct dirent *e;
+
+	*nvfs = 0;
+	*novl = 0;
+	if (!d)
+		return 1;
+
+	while ((e = readdir(d))) {
+		char mod_path[PATH_MAX], prop_path[PATH_MAX], flag_p[PATH_MAX];
+		struct um_walk probe = {0};
+		struct stat st;
+
+		if (e->d_name[0] == '.' || !strcmp(e->d_name, "nomount") ||
+		    !strcmp(e->d_name, "uranmount"))
+			continue;
+		snprintf(mod_path, sizeof(mod_path), "%s/%s", UM_MODULES_DIR, e->d_name);
+		if (stat(mod_path, &st) != 0 || !S_ISDIR(st.st_mode))
+			continue;
+		snprintf(prop_path, sizeof(prop_path), "%s/module.prop", mod_path);
+		if (is_metamodule_prop(prop_path))
+			continue;
+
+		snprintf(flag_p, sizeof(flag_p), "%s/disable", mod_path);
+		if (access(flag_p, F_OK) == 0) continue;
+		snprintf(flag_p, sizeof(flag_p), "%s/remove", mod_path);
+		if (access(flag_p, F_OK) == 0) continue;
+		snprintf(flag_p, sizeof(flag_p), "%s/skip_mount", mod_path);
+		if (access(flag_p, F_OK) == 0) continue;
+
+		enum um_backend_mode cfg_m = um_get_module_mode(e->d_name);
+		if (cfg_m == MODE_SKIP)
+			continue;
+
+		if (!realpath(mod_path, probe.path))
+			continue;
+		probe.root_len = strlen(probe.path);
+		um_walk_partitions(&probe, NULL);
+		if (!probe.has_injectable && !um_vfs_conf_exists(probe.path))
+			continue;
+
+		enum um_backend_mode eff = (cfg_m == MODE_AUTO)
+			? (gcfg->default_mode == MODE_OVERLAY ? MODE_OVERLAY : MODE_VFS)
+			: cfg_m;
+
+		if (eff == MODE_VFS && vfs_ready) {
+			if (*nvfs < 128) vfs_cand[(*nvfs)++] = strdup(e->d_name);
+		} else {
+			if (*novl < 128) ovl_cand[(*novl)++] = strdup(e->d_name);
+		}
+	}
+	closedir(d);
+	return 0;
+}
+
 static int cmd_mount_all(struct um_workspace *ws)
 {
 	struct um_global_cfg gcfg;
-	const char *vfs_ids[128];
+	const char *vfs_cand[128], *vfs_ids[128];
 	const char *ovl_ids[128];
-	int vfs_cnt = 0, ovl_cnt = 0;
+	int vfs_cand_cnt = 0, vfs_cnt = 0, ovl_cnt = 0;
 	int vfs_ready = 0;
 	const char *fallback_reason = "";
-	DIR *d;
-	struct dirent *e;
 	int err = 0;
 
 	um_load_global_cfg(&gcfg);
@@ -890,48 +1054,20 @@ static int cmd_mount_all(struct um_workspace *ws)
 		fallback_reason = "VFS LKM unavailable";
 	}
 
-	d = opendir(UM_MODULES_DIR);
-	if (!d)
+	if (collect_active_modules(&gcfg, vfs_ready, vfs_cand, &vfs_cand_cnt, ovl_ids, &ovl_cnt) != 0)
 		return 1;
 
-	while ((e = readdir(d))) {
-		char mod_path[PATH_MAX], flag_p[PATH_MAX];
-		struct stat st;
-
-		if (e->d_name[0] == '.' || !strcmp(e->d_name, "nomount") ||
-		    !strcmp(e->d_name, "uranmount"))
-			continue;
-		snprintf(mod_path, sizeof(mod_path), "%s/%s", UM_MODULES_DIR, e->d_name);
-		if (stat(mod_path, &st) != 0 || !S_ISDIR(st.st_mode))
-			continue;
-
-		snprintf(flag_p, sizeof(flag_p), "%s/disable", mod_path);
-		if (access(flag_p, F_OK) == 0) continue;
-		snprintf(flag_p, sizeof(flag_p), "%s/remove", mod_path);
-		if (access(flag_p, F_OK) == 0) continue;
-		snprintf(flag_p, sizeof(flag_p), "%s/skip_mount", mod_path);
-		if (access(flag_p, F_OK) == 0) continue;
-
-		enum um_backend_mode cfg_m = um_get_module_mode(e->d_name);
-		if (cfg_m == MODE_SKIP)
-			continue;
-
-		enum um_backend_mode eff = (cfg_m == MODE_AUTO)
-			? (gcfg.default_mode == MODE_OVERLAY ? MODE_OVERLAY : MODE_VFS)
-			: cfg_m;
-
-		if (eff == MODE_VFS && vfs_ready) {
-			if (um_load_module_vfs(mod_path, NULL) == 0) {
-				if (vfs_cnt < 128) vfs_ids[vfs_cnt++] = strdup(e->d_name);
-			} else {
-				if (ovl_cnt < 128) ovl_ids[ovl_cnt++] = strdup(e->d_name);
-				if (!fallback_reason[0]) fallback_reason = "VFS load fallback on module";
-			}
+	for (int i = 0; i < vfs_cand_cnt; i++) {
+		char mod_path[PATH_MAX];
+		snprintf(mod_path, sizeof(mod_path), "%s/%s", UM_MODULES_DIR, vfs_cand[i]);
+		if (um_load_module_vfs(mod_path, NULL) == 0) {
+			vfs_ids[vfs_cnt++] = vfs_cand[i];
 		} else {
-			if (ovl_cnt < 128) ovl_ids[ovl_cnt++] = strdup(e->d_name);
+			if (ovl_cnt < 128) ovl_ids[ovl_cnt++] = vfs_cand[i];
+			else free((void *)vfs_cand[i]);
+			if (!fallback_reason[0]) fallback_reason = "VFS load fallback on module";
 		}
 	}
-	closedir(d);
 
 	if (um_overlay_mount_modules(ovl_ids, ovl_cnt, vfs_ids, vfs_cnt,
 				     vfs_ready, fallback_reason) != 0)
@@ -949,6 +1085,8 @@ static int cmd_status(struct um_workspace *ws, int is_json)
 	int vfs_ready = 0;
 	char ver[128] = "unavailable";
 	int susfs_hidden = 0;
+	int susfs_present = (access("/proc/susfs_hide_modules", F_OK) == 0 ||
+			     access("/proc/susfs_path", F_OK) == 0);
 
 	um_load_global_cfg(&cfg);
 	ws->payload.magic = UM_MAGIC_SIG;
@@ -979,8 +1117,15 @@ static int cmd_status(struct um_workspace *ws, int is_json)
 	}
 
 	char ovl_mods[128][256];
+	char ovl_storage[32], fb_reason[256];
+	unsigned long long rt_img_bytes = 0;
 	int novl = 0, rt_vfs = 0;
-	read_runtime_lists(&rt_vfs, ovl_mods, &novl);
+	struct stat img_st;
+	int img_exists = (stat(UM_OVL_IMG_PATH, &img_st) == 0);
+	unsigned long long disk_img_bytes = img_exists ? (unsigned long long)img_st.st_size : 0;
+
+	um_read_runtime_info(&rt_vfs, ovl_mods, &novl, ovl_storage, sizeof(ovl_storage),
+			     &rt_img_bytes, fb_reason, sizeof(fb_reason));
 
 	if (is_json) {
 		printf("{\n"
@@ -988,6 +1133,7 @@ static int cmd_status(struct um_workspace *ws, int is_json)
 		       "  \"driver_version\": \"%s\",\n"
 		       "  \"default_mode\": \"%s\",\n"
 		       "  \"selinux_fallback\": %u,\n"
+		       "  \"susfs_present\": %s,\n"
 		       "  \"susfs_hide\": %d,\n"
 		       "  \"susfs_hidden\": %s,\n"
 		       "  \"nomount_alias\": %s,\n"
@@ -1000,10 +1146,14 @@ static int cmd_status(struct um_workspace *ws, int is_json)
 		       "  \"lookup_hits\": %llu,\n"
 		       "  \"open_hits\": %llu,\n"
 		       "  \"selinux_fallbacks\": %llu,\n"
-		       "  \"overlay_module_count\": %d\n"
-		       "}\n",
+		       "  \"overlay_module_count\": %d,\n"
+		       "  \"overlay_storage\": \"%s\",\n"
+		       "  \"overlay_img_exists\": %s,\n"
+		       "  \"overlay_img_bytes\": %llu,\n"
+		       "  \"fallback_reason\": \"",
 		       vfs_ready ? "true" : "false", ver, um_mode_name(cfg.default_mode),
 		       vfs_ready ? st.selinux_mode : (unsigned int)cfg.selinux_fallback,
+		       susfs_present ? "true" : "false",
 		       cfg.susfs_hide, susfs_hidden ? "true" : "false",
 		       st.nomount_alias ? "true" : "false",
 		       st.block_isolated ? "true" : "false",
@@ -1012,7 +1162,11 @@ static int cmd_status(struct um_workspace *ws, int is_json)
 		       (unsigned long long)st.lookup_hits,
 		       (unsigned long long)st.open_hits,
 		       (unsigned long long)st.selinux_fallbacks,
-		       novl);
+		       novl, ovl_storage,
+		       img_exists ? "true" : "false",
+		       rt_img_bytes ? rt_img_bytes : disk_img_bytes);
+		um_json_escape_fp(stdout, fb_reason, strlen(fb_reason));
+		printf("\"\n}\n");
 	} else {
 		printf("UranMount Status\n"
 		       "  VFS Driver:   %s (%s)\n"
@@ -1021,7 +1175,7 @@ static int cmd_status(struct um_workspace *ws, int is_json)
 		       "  Rules:        %u (opaque=%u whiteout=%u symlink=%u)\n"
 		       "  UIDs Blocked: %u (isolated=%s)\n"
 		       "  Hits:         lookup=%llu open=%llu selinux_fallback=%llu\n"
-		       "  OverlayFS:    %d module(s)\n",
+		       "  OverlayFS:    %d module(s) (%s, %llu bytes)\n",
 		       vfs_ready ? "active" : "fallback", ver,
 		       st.nomount_alias ? "yes" : "no",
 		       susfs_hidden ? "yes" : "no",
@@ -1030,7 +1184,60 @@ static int cmd_status(struct um_workspace *ws, int is_json)
 		       (unsigned long long)st.lookup_hits,
 		       (unsigned long long)st.open_hits,
 		       (unsigned long long)st.selinux_fallbacks,
-		       novl);
+		       novl, ovl_storage,
+		       rt_img_bytes ? rt_img_bytes : disk_img_bytes);
+	}
+	return 0;
+}
+
+static int cmd_img(struct um_workspace *ws, struct um_args *args)
+{
+	const char *sub = args->extra1 ? args->extra1 : "status";
+	struct um_global_cfg gcfg;
+	const char *vfs_ids[128], *ovl_ids[128];
+	int vfs_cnt = 0, ovl_cnt = 0, vfs_ready = 0;
+
+	if (!strcmp(sub, "rebuild")) {
+		uint64_t new_bytes = 0;
+		um_load_global_cfg(&gcfg);
+		ws->payload.magic = UM_MAGIC_SIG;
+		ws->payload.cmd = UM_CMD_GET_VERSION;
+		vfs_ready = (um_send_payload(&ws->payload) == 0);
+		if (collect_active_modules(&gcfg, vfs_ready, vfs_ids, &vfs_cnt, ovl_ids, &ovl_cnt) != 0)
+			return 1;
+		int rc = um_overlay_rebuild_img_for_modules(ovl_ids, ovl_cnt, vfs_ids, vfs_cnt,
+							    vfs_ready, "", &new_bytes);
+		for (int i = 0; i < vfs_cnt; i++) free((void *)vfs_ids[i]);
+		for (int i = 0; i < ovl_cnt; i++) free((void *)ovl_ids[i]);
+		if (args->is_json) {
+			printf("{\"rebuilt\": %s, \"modules\": %d, \"img_bytes\": %llu}\n",
+			       rc == 0 ? "true" : "false", ovl_cnt, (unsigned long long)new_bytes);
+		} else if (rc == 0) {
+			printf("modules.img rebuilt (%d module(s), %llu bytes)\n",
+			       ovl_cnt, (unsigned long long)new_bytes);
+		} else {
+			fprintf(stderr, "uranmount: failed to rebuild modules.img (%d)\n", rc);
+		}
+		return rc != 0;
+	}
+
+	struct stat img_st;
+	int exists = (stat(UM_OVL_IMG_PATH, &img_st) == 0);
+	unsigned long long disk_bytes = exists ? (unsigned long long)img_st.st_size : 0;
+	unsigned long long used_bytes = exists ? (unsigned long long)img_st.st_blocks * 512ULL : 0;
+	char ovl_storage[32];
+	int novl = 0, rt_vfs = 0;
+	um_read_runtime_info(&rt_vfs, NULL, &novl, ovl_storage, sizeof(ovl_storage), NULL, NULL, 0);
+
+	if (args->is_json) {
+		printf("{\"exists\": %s, \"path\": \"%s\", \"img_bytes\": %llu, \"actual_bytes\": %llu, "
+		       "\"overlay_storage\": \"%s\", \"overlay_module_count\": %d}\n",
+		       exists ? "true" : "false", UM_OVL_IMG_PATH, disk_bytes, used_bytes,
+		       ovl_storage, novl);
+	} else {
+		printf("OverlayFS Image: %s (%s, %llu bytes, sparse=%llu, storage=%s, mods=%d)\n",
+		       UM_OVL_IMG_PATH, exists ? "present" : "missing",
+		       disk_bytes, used_bytes, ovl_storage, novl);
 	}
 	return 0;
 }
@@ -1082,6 +1289,12 @@ static void parse_arguments(int argc, char **argv, struct um_args *args)
 		}
 	} else if (!strcmp(c1, "mount-all")) {
 		args->action = ACTION_MOUNT_ALL;
+	} else if (!strcmp(c1, "img")) {
+		args->action = ACTION_IMG;
+		for (int i = 2; i < argc; i++) {
+			if (!strcmp(argv[i], "--json") || !strcmp(argv[i], "json")) args->is_json = 1;
+			else if (!args->extra1) args->extra1 = argv[i];
+		}
 	} else if (!strcmp(c1, "status")) {
 		args->action = ACTION_STATUS;
 		for (int i = 2; i < argc; i++)
@@ -1137,6 +1350,10 @@ int main(int argc, char **argv)
 
 	if (args.action == ACTION_MOUNT_ALL) {
 		exit_code = cmd_mount_all(ws);
+		goto done;
+	}
+	if (args.action == ACTION_IMG) {
+		exit_code = cmd_img(ws, &args);
 		goto done;
 	}
 	if (args.action == ACTION_STATUS) {
@@ -1401,6 +1618,7 @@ int main(int argc, char **argv)
 		print_literal(
 			"UranMount CLI (uranmount / nm compat)\n"
 			"  version | status [--json] | mount-all\n"
+			"  img [status|rebuild] [--json]\n"
 			"  rule add [--whiteout|--opaque|--symlink] [--uid ...] <vpath> [<rpath>]\n"
 			"  rule del <vpath> | rule list [--json] | rule clear\n"
 			"  module load|unload <path> | module list | module mode <id> [auto|vfs|overlay|skip] | module reload <id>\n"
