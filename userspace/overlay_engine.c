@@ -4,7 +4,7 @@
  *
  * Stages OverlayFS modules into a journal-less ext4 loop image (/data/adb/uranmount/modules.img)
  * sized dynamically with Android's mke2fs + e2fsck, signature-cached for fast boots,
- * preserving ColorOS/OPLUS my_* partitions, .replace/.wh.*/.remove markers, stock child
+ * preserving ColorOS/OPLUS my_* partitions, .replace/.wh.* and .remove markers, stock child
  * submounts via pre-mount chdir(), and automatic partition SELinux context labeling.
  * Falls back cleanly to tmpfs staging only if loop/mke2fs is unavailable on a kernel.
  */
