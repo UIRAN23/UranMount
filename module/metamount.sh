@@ -27,9 +27,13 @@ rc=$?
 apply_vfs_exclusions
 
 status_json=$("$UM_BIN" status --json 2>/dev/null || true)
-vfs_ok=$(printf '%s\n' "$status_json" | sed -n 's/.*"vfs_ready": \(true\|false\).*/\1/p' | head -n 1)
-vfs_n=$(printf '%s\n' "$status_json" | sed -n 's/.*"vfs_module_count": \([0-9]*\).*/\1/p' | head -n 1)
-ovl_n=$(printf '%s\n' "$status_json" | sed -n 's/.*"overlay_module_count": \([0-9]*\).*/\1/p' | head -n 1)
+[ -n "$status_json" ] || status_json=$(cat "$UM_DATA/runtime.json" 2>/dev/null || true)
+case "$status_json" in
+    *'"vfs_ready": true'*|*'"vfs_ready":true'*) vfs_ok="true" ;;
+    *) vfs_ok="false" ;;
+esac
+vfs_n=$(printf '%s\n' "$status_json" | sed -n 's/.*"vfs_module_count": *\([0-9][0-9]*\).*/\1/p' | head -n 1)
+ovl_n=$(printf '%s\n' "$status_json" | sed -n 's/.*"overlay_module_count": *\([0-9][0-9]*\).*/\1/p' | head -n 1)
 
 if [ "$rc" -eq 0 ]; then
     if [ "$vfs_ok" = "true" ]; then

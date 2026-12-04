@@ -16,7 +16,7 @@ klogerr()  { echo "<3>uranmount: $*" > /dev/kmsg 2>/dev/null || true; }
 set_desc() {
     [ -f "$PROP_FILE" ] || return 0
     local safe
-    safe=$(printf '%s' "$1" | tr -d '#\r\n')
+    safe=$(printf '%s' "$1" | tr -d '#\r\n' | sed 's/&/\\&/g')
     sed -i "s#^description=.*#description=${safe}#" "$PROP_FILE" 2>/dev/null || true
 }
 
