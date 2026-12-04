@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.1.0-r5
+
+**Full Changelog**: https://github.com/UIRAN23/UranMount/compare/v1.1.0-r4...v1.1.0-r5
+
 ## v1.1.0-r4
 
 **Full Changelog**: https://github.com/UIRAN23/UranMount/compare/v1.1.0-r3...v1.1.0-r4
