@@ -528,6 +528,49 @@ static const char *find_tool(const char *const cands[])
 	return NULL;
 }
 
+static int run_tool_quiet(const char *prog, char *const argv[])
+{
+	pid_t pid = fork();
+	int status = 0;
+
+	if (pid < 0)
+		return -errno;
+	if (pid == 0) {
+		int devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0) {
+			dup2(devnull, STDIN_FILENO);
+			dup2(devnull, STDOUT_FILENO);
+			dup2(devnull, STDERR_FILENO);
+			if (devnull > 2) close(devnull);
+		}
+		execvp(prog, argv);
+		_exit(127);
+	}
+	while (waitpid(pid, &status, 0) < 0) {
+		if (errno != EINTR)
+			return -errno;
+	}
+	if (!WIFEXITED(status))
+		return -EIO;
+	return WEXITSTATUS(status);
+}
+
+static void try_nuke_ext4_sysfs(const char *mnt_dir)
+{
+	static const char *const ksud_cands[] = {
+		"/data/adb/ksud", "/data/adb/ksu/bin/ksud", NULL
+	};
+	for (int i = 0; ksud_cands[i]; i++) {
+		if (access(ksud_cands[i], X_OK) != 0)
+			continue;
+		char *const argv[] = {
+			(char *)ksud_cands[i], "kernel", "nuke-ext4-sysfs", (char *)mnt_dir, NULL
+		};
+		if (run_tool_quiet(ksud_cands[i], argv) == 0)
+			break;
+	}
+}
+
 static int run_tool(const char *prog, char *const argv[])
 {
 	pid_t pid = fork();
@@ -851,7 +894,7 @@ static int fsopen_overlay_mount(const char *lowerdir, const char *dest)
 	if (fsfd < 0)
 		return -errno;
 	if (syscall(__NR_fsconfig, (int)fsfd, FSCONFIG_SET_STRING, "lowerdir", lowerdir, 0) < 0 ||
-	    syscall(__NR_fsconfig, (int)fsfd, FSCONFIG_SET_STRING, "source", "overlay", 0) < 0 ||
+	    syscall(__NR_fsconfig, (int)fsfd, FSCONFIG_SET_STRING, "source", "KSU", 0) < 0 ||
 	    syscall(__NR_fsconfig, (int)fsfd, FSCONFIG_CMD_CREATE, NULL, NULL, 0) < 0) {
 		int e = -errno;
 		close((int)fsfd);
@@ -911,7 +954,7 @@ static int do_overlay_mount(const char layers[][PATH_MAX], int nlayers,
 		return -E2BIG;
 	snprintf(lowerdir + pos, sizeof(lowerdir) - pos, "%s", esc);
 
-	if (mount("overlay", dest, "overlay", MS_RDONLY, lowerdir) == 0)
+	if (mount("KSU", dest, "overlay", MS_RDONLY, lowerdir) == 0)
 		return 0;
 	return -errno;
 }
@@ -1083,7 +1126,8 @@ static void write_runtime_json(const char *vfs_ids[], int vfs_count,
 	rename(tmp, UM_RUNTIME_FILE);
 }
 
-void um_read_runtime_info(int *vfs_ready, char ovl_mods[][256], int *novl,
+void um_read_runtime_info(int *vfs_ready, int *nvfs,
+			  char ovl_mods[][256], int *novl,
 			  char *ovl_storage, size_t storage_sz,
 			  unsigned long long *img_bytes,
 			  char *fallback_reason, size_t fb_sz)
@@ -1093,6 +1137,7 @@ void um_read_runtime_info(int *vfs_ready, char ovl_mods[][256], int *novl,
 	size_t n;
 
 	if (vfs_ready) *vfs_ready = 0;
+	if (nvfs) *nvfs = 0;
 	if (novl) *novl = 0;
 	if (ovl_storage && storage_sz) snprintf(ovl_storage, storage_sz, "none");
 	if (img_bytes) *img_bytes = 0;
@@ -1127,6 +1172,21 @@ void um_read_runtime_info(int *vfs_ready, char ovl_mods[][256], int *novl,
 			if (l >= fb_sz) l = fb_sz - 1;
 			memcpy(fallback_reason, p + 1, l);
 			fallback_reason[l] = '\0';
+		}
+	}
+	if (nvfs && (p = strstr(buf, "\"vfs_modules\":"))) {
+		p = strchr(p, '[');
+		const char *end = p ? strchr(p, ']') : NULL;
+		if (p && end) {
+			while (p < end) {
+				const char *q1 = memchr(p, '"', (size_t)(end - p));
+				if (!q1) break;
+				q1++;
+				const char *q2 = memchr(q1, '"', (size_t)(end - q1));
+				if (!q2) break;
+				if (q2 > q1) (*nvfs)++;
+				p = q2 + 1;
+			}
 		}
 	}
 	if (ovl_mods && novl && (p = strstr(buf, "\"overlay_modules\":"))) {
@@ -1216,6 +1276,7 @@ int um_overlay_mount_modules(const char *mod_ids[], int mod_count,
 		um_mkdir_p(UM_OVL_IMG_MNT, 0700);
 		umount2(UM_OVL_IMG_MNT, MNT_DETACH);
 		if (mount_ext4_with_repair(UM_OVL_IMG_PATH, UM_OVL_IMG_MNT, 1) == 0) {
+			try_nuke_ext4_sysfs(UM_OVL_IMG_MNT);
 			storage = "ext4-img";
 			img_ready = 1;
 			if (stat(UM_OVL_IMG_PATH, &img_st) == 0)

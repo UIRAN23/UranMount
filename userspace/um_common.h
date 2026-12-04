@@ -209,7 +209,8 @@ int um_overlay_rebuild_img_for_modules(const char *mod_ids[], int mod_count,
 				       const char *vfs_ids[], int vfs_count,
 				       int vfs_ready, const char *fallback_reason,
 				       uint64_t *out_img_bytes);
-void um_read_runtime_info(int *vfs_ready, char ovl_mods[][256], int *novl,
+void um_read_runtime_info(int *vfs_ready, int *nvfs,
+			  char ovl_mods[][256], int *novl,
 			  char *ovl_storage, size_t storage_sz,
 			  unsigned long long *img_bytes,
 			  char *fallback_reason, size_t fb_sz);

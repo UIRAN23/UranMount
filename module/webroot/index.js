@@ -834,6 +834,8 @@ async function loadHome(readModuleInfo = readModules) {
                     active,
                     vfsReady,
                     nmMode,
+                    rulesCount: Number(st.rules_count || 0),
+                    vfsHits: Number(st.lookup_hits || 0) + Number(st.open_hits || 0),
                     overlayStorage: st.overlay_storage || 'none',
                     overlayImgBytes: Number(st.overlay_img_bytes || 0),
                     overlayImgExists: Boolean(st.overlay_img_exists),
@@ -860,11 +862,16 @@ function updateHomeStats() {
     const mounted = moduleInfoCache.filter(m => m.fileCount > 0);
     const vfsCount = mounted.filter(m => m.effectiveMode === 'vfs').length;
     const ovlCount = mounted.filter(m => m.effectiveMode === 'overlay').length;
-    if (ovlCount > 0) {
-        stats.textContent = translate('status_hybrid_counts', { total: mounted.length, vfs: vfsCount, overlay: ovlCount });
-    } else {
-        stats.textContent = mounted.length === 1 ? translate('module_injected_count') : translate('modules_injected_count', { count: mounted.length });
+    const st = lastStatusJson || {};
+    const rules = Number(st.rules_count || 0);
+    const hits = Number(st.lookup_hits || 0) + Number(st.open_hits || 0);
+    let base = ovlCount > 0
+        ? translate('status_hybrid_counts', { total: mounted.length, vfs: vfsCount, overlay: ovlCount })
+        : (mounted.length === 1 ? translate('module_injected_count') : translate('modules_injected_count', { count: mounted.length }));
+    if (globalVfsReady && rules > 0) {
+        base += ` · ${formatNumber(hits)} hits`;
     }
+    stats.textContent = base;
 }
 
 function applyHomeData(data) {
@@ -909,9 +916,9 @@ function applyHomeData(data) {
     if (el.overlayImg) {
         if (data.overlayStorage === 'ext4-img' || data.overlayImgExists) {
             const mb = Math.max(1, Math.round((data.overlayImgBytes || 0) / (1024 * 1024)));
-            el.overlayImg.textContent = translate('img_ext4_size', { mb });
+            el.overlayImg.textContent = translate('img_ext4_size', { mb }) + ' · KSU umount';
         } else if (data.overlayStorage === 'tmpfs') {
-            el.overlayImg.textContent = translate('img_tmpfs');
+            el.overlayImg.textContent = translate('img_tmpfs') + ' · KSU umount';
         } else {
             el.overlayImg.textContent = translate('img_standby');
         }
@@ -1491,6 +1498,7 @@ const setDumpNowVisible = on => {
 
 let currentDefaultBackend = 'auto';
 const BACKEND_LABEL_KEYS = { auto: 'backend_auto', vfs: 'backend_vfs', overlay: 'backend_overlay' };
+const BACKEND_SHORT_KEYS = { auto: 'pill_auto', vfs: 'pill_vfs', overlay: 'pill_overlay' };
 function renderDefaultBackendPicker() {
     const wrapper = document.getElementById('default-mode-select-wrapper');
     const valueDisplay = document.getElementById('default-mode-select-value');
@@ -1503,7 +1511,7 @@ function renderDefaultBackendPicker() {
         optionEl.className = `custom-select-option ${mode === currentDefaultBackend ? 'selected' : ''}`;
         const label = translate(BACKEND_LABEL_KEYS[mode]);
         optionEl.textContent = label;
-        if (mode === currentDefaultBackend) valueDisplay.textContent = label;
+        if (mode === currentDefaultBackend) valueDisplay.textContent = translate(BACKEND_SHORT_KEYS[mode]);
 
         optionEl.onclick = async (e) => {
             e.stopPropagation();

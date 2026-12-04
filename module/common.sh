@@ -183,6 +183,31 @@ ensure_lkm_loaded() {
     return 1
 }
 
+apply_vfs_exclusions() {
+    [ -x "$UM_BIN" ] || return 0
+    "$UM_BIN" version >/dev/null 2>&1 || return 0
+
+    if [ -f "$UM_DATA/exclusions.json" ]; then
+        local uids
+        uids=$(grep -o '"uid"[[:space:]]*:[[:space:]]*[0-9"]*' "$UM_DATA/exclusions.json" 2>/dev/null | grep -o '[0-9]\+')
+        if [ -n "$uids" ]; then
+            set -f
+            "$UM_BIN" uid add $uids >/dev/null 2>&1 || true
+            set +f
+        fi
+    fi
+
+    if [ -f "$UM_DATA/.block_isolated_uids" ] || [ "$(cfg_get block_isolated)" = "1" ]; then
+        "$UM_BIN" uid block_isolated on >/dev/null 2>&1 || true
+    fi
+
+    if [ "$(cfg_get selinux_fallback)" = "0" ]; then
+        "$UM_BIN" selinux off >/dev/null 2>&1 || true
+    else
+        "$UM_BIN" selinux on >/dev/null 2>&1 || true
+    fi
+}
+
 dump_all_rules_logcat() {
     log -t uranmount -p i "rules dump started (triggered $*)"
     "$UM_BIN" rule list 2>&1 | {

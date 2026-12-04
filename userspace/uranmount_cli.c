@@ -859,7 +859,7 @@ static int cmd_module_list(struct um_workspace *ws, struct um_args *args)
 
 	if (!d) return 1;
 	um_load_global_cfg(&gcfg);
-	um_read_runtime_info(&rt_vfs, ovl_mods, &novl, NULL, 0, NULL, NULL, 0);
+	um_read_runtime_info(&rt_vfs, NULL, ovl_mods, &novl, NULL, 0, NULL, NULL, 0);
 
 	ws->payload.magic = UM_MAGIC_SIG;
 	ws->payload.cmd = UM_CMD_GET_VERSION;
@@ -1119,12 +1119,12 @@ static int cmd_status(struct um_workspace *ws, int is_json)
 	char ovl_mods[128][256];
 	char ovl_storage[32], fb_reason[256];
 	unsigned long long rt_img_bytes = 0;
-	int novl = 0, rt_vfs = 0;
+	int nvfs = 0, novl = 0, rt_vfs = 0;
 	struct stat img_st;
 	int img_exists = (stat(UM_OVL_IMG_PATH, &img_st) == 0);
 	unsigned long long disk_img_bytes = img_exists ? (unsigned long long)img_st.st_size : 0;
 
-	um_read_runtime_info(&rt_vfs, ovl_mods, &novl, ovl_storage, sizeof(ovl_storage),
+	um_read_runtime_info(&rt_vfs, &nvfs, ovl_mods, &novl, ovl_storage, sizeof(ovl_storage),
 			     &rt_img_bytes, fb_reason, sizeof(fb_reason));
 
 	if (is_json) {
@@ -1146,6 +1146,7 @@ static int cmd_status(struct um_workspace *ws, int is_json)
 		       "  \"lookup_hits\": %llu,\n"
 		       "  \"open_hits\": %llu,\n"
 		       "  \"selinux_fallbacks\": %llu,\n"
+		       "  \"vfs_module_count\": %d,\n"
 		       "  \"overlay_module_count\": %d,\n"
 		       "  \"overlay_storage\": \"%s\",\n"
 		       "  \"overlay_img_exists\": %s,\n"
@@ -1162,21 +1163,21 @@ static int cmd_status(struct um_workspace *ws, int is_json)
 		       (unsigned long long)st.lookup_hits,
 		       (unsigned long long)st.open_hits,
 		       (unsigned long long)st.selinux_fallbacks,
-		       novl, ovl_storage,
+		       nvfs, novl, ovl_storage,
 		       img_exists ? "true" : "false",
 		       rt_img_bytes ? rt_img_bytes : disk_img_bytes);
 		um_json_escape_fp(stdout, fb_reason, strlen(fb_reason));
 		printf("\"\n}\n");
 	} else {
 		printf("UranMount Status\n"
-		       "  VFS Driver:   %s (%s)\n"
+		       "  VFS Driver:   %s (%s, %d mod(s))\n"
 		       "  NoMount IPC:  %s\n"
 		       "  SusFS Hidden: %s\n"
 		       "  Rules:        %u (opaque=%u whiteout=%u symlink=%u)\n"
 		       "  UIDs Blocked: %u (isolated=%s)\n"
 		       "  Hits:         lookup=%llu open=%llu selinux_fallback=%llu\n"
 		       "  OverlayFS:    %d module(s) (%s, %llu bytes)\n",
-		       vfs_ready ? "active" : "fallback", ver,
+		       vfs_ready ? "active" : "fallback", ver, nvfs,
 		       st.nomount_alias ? "yes" : "no",
 		       susfs_hidden ? "yes" : "no",
 		       st.rules_count, st.opaque_count, st.whiteout_count, st.symlink_count,
@@ -1227,7 +1228,7 @@ static int cmd_img(struct um_workspace *ws, struct um_args *args)
 	unsigned long long used_bytes = exists ? (unsigned long long)img_st.st_blocks * 512ULL : 0;
 	char ovl_storage[32];
 	int novl = 0, rt_vfs = 0;
-	um_read_runtime_info(&rt_vfs, NULL, &novl, ovl_storage, sizeof(ovl_storage), NULL, NULL, 0);
+	um_read_runtime_info(&rt_vfs, NULL, NULL, &novl, ovl_storage, sizeof(ovl_storage), NULL, NULL, 0);
 
 	if (args->is_json) {
 		printf("{\"exists\": %s, \"path\": \"%s\", \"img_bytes\": %llu, \"actual_bytes\": %llu, "

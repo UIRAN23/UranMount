@@ -341,11 +341,12 @@ md-icon svg { width: 1em; height: 1em; fill: currentColor; display: block; }
 .exclusion-app { display: flex; align-items: center; gap: var(--nm-gap-relaxed); min-width: 0; overflow: hidden; }
 .app-meta { align-items: flex-end; gap: 4px; flex: 0 0 auto; text-align: end; }
 
-.custom-select-wrapper { position: relative; width: min-content; word-break: keep-all; user-select: none; }
+.custom-select-wrapper { position: relative; width: auto; max-width: 176px; min-width: 0; user-select: none; }
 .custom-select-trigger {
-    height: 52px; padding: 0 12px; gap: 4px; border: 1px solid currentColor;
-    border-radius: 12px; font-size: 16px; cursor: pointer; transition: all 150ms ease;
+    min-height: 46px; height: auto; max-width: 100%; padding: 6px 10px 6px 14px; gap: 4px; border: 1px solid currentColor;
+    border-radius: 12px; font-size: 14.5px; cursor: pointer; transition: all 150ms ease; white-space: nowrap;
 }
+.custom-select-trigger > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .dropdown-arrow { transition: transform 150ms ease; margin-inline-end: -6px; }
 .custom-select-wrapper.open .custom-select-trigger {
     border-color: var(--md-sys-color-primary);
