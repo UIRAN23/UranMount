@@ -11,9 +11,11 @@
 #include "um_common.h"
 
 #define MAX_OVL_PARTS     64
-#define MAX_OVL_LAYERS    60
+#define MAX_OVL_LAYERS    256
+#define MAX_FLAT_OVL_LAYERS 58
 #define MAX_CHILD_MNTS    64
 #define UM_OVL_IMG_REBUILD_MNT "/dev/.uranmount_img_build"
+#define UM_OVL_COLLAPSE_ROOT   "/dev/.uranmount_stg"
 
 #define EXT4_MIN_IMG_BYTES    (64ULL * 1024ULL * 1024ULL)
 #define EXT4_HEADROOM_BYTES   (16ULL * 1024ULL * 1024ULL)
@@ -21,6 +23,9 @@
 #define EXT4_BYTES_PER_INODE  4096ULL
 #define EXT4_MAX_1K_LIMIT     (256ULL * 1024ULL * 1024ULL)
 
+#ifndef __NR_open_tree
+#define __NR_open_tree 428
+#endif
 #ifndef __NR_move_mount
 #define __NR_move_mount 429
 #endif
@@ -34,6 +39,15 @@
 #define __NR_fsmount 432
 #endif
 
+#ifndef OPEN_TREE_CLONE
+#define OPEN_TREE_CLONE 1
+#endif
+#ifndef OPEN_TREE_CLOEXEC
+#define OPEN_TREE_CLOEXEC O_CLOEXEC
+#endif
+#ifndef AT_RECURSIVE
+#define AT_RECURSIVE 0x8000
+#endif
 #ifndef FSOPEN_CLOEXEC
 #define FSOPEN_CLOEXEC 0x00000001
 #endif
@@ -528,7 +542,7 @@ static const char *find_tool(const char *const cands[])
 	return NULL;
 }
 
-static int run_tool_quiet(const char *prog, char *const argv[])
+static int run_tool_ex(const char *prog, char *const argv[], int quiet_err)
 {
 	pid_t pid = fork();
 	int status = 0;
@@ -540,7 +554,8 @@ static int run_tool_quiet(const char *prog, char *const argv[])
 		if (devnull >= 0) {
 			dup2(devnull, STDIN_FILENO);
 			dup2(devnull, STDOUT_FILENO);
-			dup2(devnull, STDERR_FILENO);
+			if (quiet_err)
+				dup2(devnull, STDERR_FILENO);
 			if (devnull > 2) close(devnull);
 		}
 		execvp(prog, argv);
@@ -566,35 +581,14 @@ static void try_nuke_ext4_sysfs(const char *mnt_dir)
 		char *const argv[] = {
 			(char *)ksud_cands[i], "kernel", "nuke-ext4-sysfs", (char *)mnt_dir, NULL
 		};
-		if (run_tool_quiet(ksud_cands[i], argv) == 0)
+		if (run_tool_ex(ksud_cands[i], argv, 1) == 0)
 			break;
 	}
 }
 
 static int run_tool(const char *prog, char *const argv[])
 {
-	pid_t pid = fork();
-	int status = 0;
-
-	if (pid < 0)
-		return -errno;
-	if (pid == 0) {
-		int devnull = open("/dev/null", O_RDWR);
-		if (devnull >= 0) {
-			dup2(devnull, STDIN_FILENO);
-			dup2(devnull, STDOUT_FILENO);
-			if (devnull > 2) close(devnull);
-		}
-		execvp(prog, argv);
-		_exit(127);
-	}
-	while (waitpid(pid, &status, 0) < 0) {
-		if (errno != EINTR)
-			return -errno;
-	}
-	if (!WIFEXITED(status))
-		return -EIO;
-	return WEXITSTATUS(status);
+	return run_tool_ex(prog, argv, 0);
 }
 
 static uint64_t plan_ext4_image_bytes(uint64_t data_bytes, uint64_t entries)
@@ -845,6 +839,21 @@ static void escape_opt_val(const char *src, char *dst, size_t dst_sz)
 	dst[di] = '\0';
 }
 
+static void decode_mountinfo_path(char *s)
+{
+	char *r = s, *w = s;
+	while (*r) {
+		if (r[0] == '\\' && r[1] >= '0' && r[1] <= '3' &&
+		    r[2] >= '0' && r[2] <= '7' && r[3] >= '0' && r[3] <= '7') {
+			*w++ = (char)(((r[1] - '0') << 6) | ((r[2] - '0') << 3) | (r[3] - '0'));
+			r += 4;
+		} else {
+			*w++ = *r++;
+		}
+	}
+	*w = '\0';
+}
+
 static int collect_child_mounts(const char *root, char out[][PATH_MAX], int max_out)
 {
 	FILE *fp = fopen("/proc/mounts", "r");
@@ -862,6 +871,7 @@ static int collect_child_mounts(const char *root, char out[][PATH_MAX], int max_
 		sp2 = strchr(sp1, ' ');
 		if (!sp2) continue;
 		*sp2 = '\0';
+		decode_mountinfo_path(sp1);
 		if (strncmp(sp1, root, rlen) == 0 && sp1[rlen] == '/' && strcmp(sp1, root) != 0) {
 			int dup = 0;
 			for (int i = 0; i < count; i++) {
@@ -884,6 +894,20 @@ static int collect_child_mounts(const char *root, char out[][PATH_MAX], int max_
 		}
 	}
 	return count;
+}
+
+static int bind_mount_rec(const char *from, const char *to)
+{
+	long tfd = syscall(__NR_open_tree, AT_FDCWD, from,
+			   (long)(OPEN_TREE_CLOEXEC | OPEN_TREE_CLONE | AT_RECURSIVE));
+	if (tfd >= 0) {
+		long rc = syscall(__NR_move_mount, (int)tfd, "", AT_FDCWD, to,
+				  (long)MOVE_MOUNT_F_EMPTY_PATH);
+		close((int)tfd);
+		if (rc == 0)
+			return 0;
+	}
+	return mount(from, to, NULL, MS_BIND | MS_REC, NULL) == 0 ? 0 : -errno;
 }
 
 static int fsopen_overlay_mount(const char *lowerdir, const char *dest)
@@ -913,29 +937,28 @@ static int fsopen_overlay_mount(const char *lowerdir, const char *dest)
 	return 0;
 }
 
-static int do_overlay_mount(const char layers[][PATH_MAX], int nlayers,
-			    const char *lowest, const char *dest)
+static int mount_overlay_flat(const char *const layers[], int nlayers, const char *dest)
 {
 	char lowerdir[16384];
 	char esc[PATH_MAX * 2];
 	size_t pos = 0;
 	int rc;
 
-	if (!nlayers)
+	if (nlayers <= 0)
 		return 0;
 
 	/* First try fsopen() which avoids the 4 KiB mount(2) option page limit */
 	for (int i = 0; i < nlayers; i++) {
 		size_t l = strlen(layers[i]);
-		if (pos + l + 2 >= sizeof(lowerdir))
+		size_t need = pos + l + (i + 1 < nlayers ? 2U : 1U);
+		if (need >= sizeof(lowerdir))
 			return -E2BIG;
 		memcpy(lowerdir + pos, layers[i], l);
 		pos += l;
-		lowerdir[pos++] = ':';
+		if (i + 1 < nlayers)
+			lowerdir[pos++] = ':';
 	}
-	if (pos + strlen(lowest) + 1 >= sizeof(lowerdir))
-		return -E2BIG;
-	strcpy(lowerdir + pos, lowest);
+	lowerdir[pos] = '\0';
 
 	rc = fsopen_overlay_mount(lowerdir, dest);
 	if (rc == 0)
@@ -947,16 +970,56 @@ static int do_overlay_mount(const char layers[][PATH_MAX], int nlayers,
 		escape_opt_val(layers[i], esc, sizeof(esc));
 		if (pos + strlen(esc) + 4 >= 4096)
 			return -E2BIG;
-		pos += (size_t)snprintf(lowerdir + pos, sizeof(lowerdir) - pos, "%s:", esc);
+		pos += (size_t)snprintf(lowerdir + pos, sizeof(lowerdir) - pos,
+					i + 1 < nlayers ? "%s:" : "%s", esc);
 	}
-	escape_opt_val(lowest, esc, sizeof(esc));
-	if (pos + strlen(esc) + 4 >= 4096)
-		return -E2BIG;
-	snprintf(lowerdir + pos, sizeof(lowerdir) - pos, "%s", esc);
 
 	if (mount("KSU", dest, "overlay", MS_RDONLY, lowerdir) == 0)
 		return 0;
 	return -errno;
+}
+
+static int g_stage_seq;
+
+static int do_overlay_mount(const char layers[][PATH_MAX], int nlayers,
+			    const char *lowest, const char *dest)
+{
+	const char *ptrs[MAX_OVL_LAYERS + 1];
+	char stg_dirs[16][PATH_MAX];
+	int nstg = 0;
+	int total;
+
+	if (!nlayers)
+		return 0;
+
+	for (int i = 0; i < nlayers; i++)
+		ptrs[i] = layers[i];
+	ptrs[nlayers] = lowest;
+	total = nlayers + 1;
+
+	/* Collapse tail layers through staging overlays when total exceeds kernel limit */
+	while (total > MAX_FLAT_OVL_LAYERS) {
+		int take = total - (MAX_FLAT_OVL_LAYERS - 1);
+		int start;
+		if (take < 2) take = 2;
+		if (take > MAX_FLAT_OVL_LAYERS) take = MAX_FLAT_OVL_LAYERS;
+		if (nstg >= 16)
+			return -E2BIG;
+		start = total - take;
+
+		um_mkdir_p(UM_OVL_COLLAPSE_ROOT, 0700);
+		snprintf(stg_dirs[nstg], PATH_MAX, "%s/s%d", UM_OVL_COLLAPSE_ROOT, ++g_stage_seq);
+		if (um_mkdir_p(stg_dirs[nstg], 0755) != 0)
+			return -errno;
+		int rc = mount_overlay_flat(&ptrs[start], take, stg_dirs[nstg]);
+		if (rc != 0)
+			return rc;
+		ptrs[start] = stg_dirs[nstg];
+		total = start + 1;
+		nstg++;
+	}
+
+	return mount_overlay_flat(ptrs, total, dest);
 }
 
 static int mount_target_overlay(struct ovl_target_plan *plan)
@@ -982,25 +1045,29 @@ static int mount_target_overlay(struct ovl_target_plan *plan)
 		size_t tlen = strlen(plan->target);
 		for (int i = 0; i < nchildren; i++) {
 			const char *rel = children[i] + tlen + 1;
-			char sub_layers[MAX_OVL_LAYERS][PATH_MAX];
+			char (*sub_layers)[PATH_MAX];
 			int sub_n = 0;
 			struct stat st;
 
 			if (stat(rel, &st) != 0 || !S_ISDIR(st.st_mode))
 				continue;
-			for (int k = 0; k < plan->nlayers && sub_n < MAX_OVL_LAYERS; k++) {
-				char cand[PATH_MAX];
-				if (snprintf(cand, sizeof(cand), "%s/%s", plan->layers[k], rel) < (int)sizeof(cand)) {
-					if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode))
-						snprintf(sub_layers[sub_n++], PATH_MAX, "%s", cand);
+			sub_layers = calloc(MAX_OVL_LAYERS, PATH_MAX);
+			if (sub_layers) {
+				for (int k = 0; k < plan->nlayers && sub_n < MAX_OVL_LAYERS; k++) {
+					char cand[PATH_MAX];
+					if (snprintf(cand, sizeof(cand), "%s/%s", plan->layers[k], rel) < (int)sizeof(cand)) {
+						if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode))
+							snprintf(sub_layers[sub_n++], PATH_MAX, "%s", cand);
+					}
 				}
-			}
-			if (sub_n > 0) {
-				if (do_overlay_mount(sub_layers, sub_n, rel, children[i]) == 0)
+				if (sub_n > 0 && do_overlay_mount(sub_layers, sub_n, rel, children[i]) == 0) {
+					free(sub_layers);
 					continue;
+				}
+				free(sub_layers);
 			}
-			/* Best-effort restore of native child submount */
-			mount(rel, children[i], NULL, MS_BIND | MS_REC, NULL);
+			/* Best-effort restore of native child submount via open_tree/move_mount */
+			bind_mount_rec(rel, children[i]);
 		}
 	}
 
@@ -1019,6 +1086,9 @@ static struct ovl_target_plan *find_or_add_plan(struct ovl_target_plan *plans, i
 	char target[64];
 	struct stat st;
 
+	/* /apex is managed directly by apexd; never mount OverlayFS over /apex */
+	if (!strcmp(part, "apex"))
+		return NULL;
 	if (!strcmp(part, "system")) {
 		snprintf(target, sizeof(target), "/system");
 	} else {
@@ -1239,7 +1309,7 @@ int um_overlay_mount_modules(const char *mod_ids[], int mod_count,
 			     const char *vfs_ids[], int vfs_count,
 			     int vfs_ready, const char *fallback_reason)
 {
-	static struct ovl_target_plan plans[MAX_OVL_PARTS];
+	struct ovl_target_plan *plans = NULL;
 	int nplans = 0;
 	int err = 0;
 	const char *storage = "none";
@@ -1259,6 +1329,10 @@ int um_overlay_mount_modules(const char *mod_ids[], int mod_count,
 				   plans, 0, vfs_ready, fallback_reason, "none", 0);
 		return 0;
 	}
+
+	plans = calloc(MAX_OVL_PARTS, sizeof(*plans));
+	if (!plans)
+		return -ENOMEM;
 
 	/* 1. Try cached/fresh ext4 image at /data/adb/uranmount/modules.img */
 	int need_rebuild = 1;
@@ -1309,5 +1383,6 @@ int um_overlay_mount_modules(const char *mod_ids[], int mod_count,
 
 	write_runtime_json(vfs_ids, vfs_count, mod_ids, mod_count,
 			   plans, nplans, vfs_ready, fallback_reason, storage, img_bytes);
+	free(plans);
 	return err;
 }

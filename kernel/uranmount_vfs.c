@@ -1503,13 +1503,25 @@ static int um_xattr_set(const struct xattr_handler *handler, UM_IDMAP_ARG struct
 static int um_encode_fh(struct inode *inode, __u32 *fh, int *max_len, struct inode *parent)
 {
 	struct um_sop *um_sop;
+	int (*encode_fh)(struct inode *, __u32 *, int *, struct inode *) = NULL;
 
+	/*
+	 * Kernel inotify/fanotify fdinfo walks reach encode_fh even without NFS;
+	 * refuse virtual inodes OR virtual parents with FILEID_INVALID (never negative
+	 * errno), and invoke the underlying encoder outside RCU since it may sleep.
+	 */
 	if (um_inode_is_virtual(inode))
-		return -ESTALE;
+		return FILEID_INVALID;
+	if (parent && um_inode_is_virtual(parent))
+		return FILEID_INVALID;
+
+	rcu_read_lock();
 	um_sop = um_get_sop(smp_load_acquire(&inode->i_sb->s_op));
-	if (!um_sop || !um_sop->orig_export_op || !um_sop->orig_export_op->encode_fh)
-		return -EOPNOTSUPP;
-	return um_sop->orig_export_op->encode_fh(inode, fh, max_len, parent);
+	if (um_sop && um_sop->orig_export_op)
+		encode_fh = um_sop->orig_export_op->encode_fh;
+	rcu_read_unlock();
+
+	return encode_fh ? encode_fh(inode, fh, max_len, parent) : FILEID_INVALID;
 }
 
 static int um_shutdown_sync_fs(struct super_block *sb, int wait)

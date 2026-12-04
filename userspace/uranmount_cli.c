@@ -491,6 +491,23 @@ static int path_has_prefix(const char *path, size_t len, const char *prefix, siz
 	return plen <= len && (plen == len || path[plen] == '/') && !memcmp(path, prefix, plen);
 }
 
+static int is_protected_dir(const char *vpath)
+{
+	const char *p, *base;
+
+	if (!vpath || vpath[0] != '/')
+		return 1;
+	p = vpath + 1;
+	if (!strchr(p, '/') && (!strcmp(p, "system") || is_known_partition(p, strlen(p))))
+		return 1;
+	base = strrchr(vpath, '/');
+	base = base ? base + 1 : vpath;
+	if (!strcmp(base, "bin") || !strcmp(base, "lib") ||
+	    !strcmp(base, "lib64") || !strcmp(base, "etc"))
+		return 1;
+	return 0;
+}
+
 static void emit_walk_rule(struct um_walk *ctx, unsigned int flags, const char *override_r)
 {
 	static const struct um_args global_rule = {0};
@@ -507,10 +524,13 @@ static void emit_walk_rule(struct um_walk *ctx, unsigned int flags, const char *
 }
 
 static int walk_module_dir(struct um_walk *ctx, int parent_fd, const char *name,
-			   unsigned char type, const struct um_ancestor *parent)
+			   unsigned char type, const struct um_ancestor *parent, int depth)
 {
 	struct stat st;
 	int rc = 0;
+
+	if (depth >= 64)
+		return -ELOOP;
 
 	if (type == DT_UNKNOWN) {
 		if (fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW))
@@ -569,6 +589,8 @@ static int walk_module_dir(struct um_walk *ctx, int parent_fd, const char *name,
 	unsigned int cmd = ctx->payload ? ctx->payload->cmd : UM_CMD_UNSPEC;
 	int flags = check_dir_markers(dirfd(d), cmd != UM_CMD_DEL_RULE);
 	if (flags < 0) { rc = flags; goto done; }
+	if (flags && is_protected_dir(um_vpath(ctx)))
+		flags = 0;
 	if (flags) emit_walk_rule(ctx, (unsigned int)flags, NULL);
 	if (flags == UM_FLAG_WHITEOUT && cmd != UM_CMD_DEL_RULE) goto done;
 
@@ -587,7 +609,7 @@ static int walk_module_dir(struct um_walk *ctx, int parent_fd, const char *name,
 		}
 		ctx->path[len] = '/';
 		strcpy(ctx->path + len + 1, e->d_name);
-		rc = walk_module_dir(ctx, dirfd(d), e->d_name, e->d_type, &here);
+		rc = walk_module_dir(ctx, dirfd(d), e->d_name, e->d_type, &here, depth + 1);
 		ctx->path[len] = '\0';
 		if (rc) break;
 	}
@@ -764,7 +786,7 @@ int um_walk_partitions(struct um_walk *ctx, const char *override_targets)
 			continue;
 		snprintf(ctx->path + ctx->root_len, sizeof(ctx->path) - ctx->root_len,
 			 "/%s", parts[i]);
-		int rc = walk_module_dir(ctx, AT_FDCWD, ctx->path, DT_DIR, NULL);
+		int rc = walk_module_dir(ctx, AT_FDCWD, ctx->path, DT_DIR, NULL, 0);
 		ctx->path[ctx->root_len] = '\0';
 		if (rc) return rc;
 	}
@@ -1046,10 +1068,17 @@ static int cmd_mount_all(struct um_workspace *ws)
 	ws->payload.magic = UM_MAGIC_SIG;
 	ws->payload.cmd = UM_CMD_GET_VERSION;
 	if (um_send_payload(&ws->payload) == 0) {
-		vfs_ready = 1;
-		ws->payload.cmd = UM_CMD_SELINUX_MODE;
-		ws->payload.arg1 = (um_u32)gcfg.selinux_fallback;
-		um_send_payload(&ws->payload);
+		if (access(UM_VFS_GUARD_FILE, F_OK) == 0) {
+			unlink(UM_VFS_GUARD_FILE);
+			vfs_ready = 0;
+			fallback_reason = "VFS boot guard active (auto-fallback to OverlayFS)";
+			fprintf(stderr, "uranmount: previous VFS boot guard detected, falling back to OverlayFS\n");
+		} else {
+			vfs_ready = 1;
+			ws->payload.cmd = UM_CMD_SELINUX_MODE;
+			ws->payload.arg1 = (um_u32)gcfg.selinux_fallback;
+			um_send_payload(&ws->payload);
+		}
 	} else {
 		fallback_reason = "VFS LKM unavailable";
 	}
@@ -1057,6 +1086,11 @@ static int cmd_mount_all(struct um_workspace *ws)
 	if (collect_active_modules(&gcfg, vfs_ready, vfs_cand, &vfs_cand_cnt, ovl_ids, &ovl_cnt) != 0)
 		return 1;
 
+	if (vfs_cand_cnt > 0) {
+		um_mkdir_p(UM_DATA_DIR, 0755);
+		int gfd = open(UM_VFS_GUARD_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+		if (gfd >= 0) close(gfd);
+	}
 	for (int i = 0; i < vfs_cand_cnt; i++) {
 		char mod_path[PATH_MAX];
 		snprintf(mod_path, sizeof(mod_path), "%s/%s", UM_MODULES_DIR, vfs_cand[i]);
@@ -1068,6 +1102,7 @@ static int cmd_mount_all(struct um_workspace *ws)
 			if (!fallback_reason[0]) fallback_reason = "VFS load fallback on module";
 		}
 	}
+	unlink(UM_VFS_GUARD_FILE);
 
 	if (um_overlay_mount_modules(ovl_ids, ovl_cnt, vfs_ids, vfs_cnt,
 				     vfs_ready, fallback_reason) != 0)

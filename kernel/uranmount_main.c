@@ -890,13 +890,11 @@ static int __init uranmount_init(void)
 	}
 
 	ret = register_key_type(&um_key_nomount);
-	if (ret == 0) {
-		um_nomount_alias_active = true;
-	} else {
+	um_nomount_alias_active = (ret == 0);
+	if (!um_nomount_alias_active)
 		um_info("nomount key_type already registered (%d), continuing with uranmount IPC only\n",
 			ret);
-		um_nomount_alias_active = false;
-	}
+	THIS_MODULE->mkobj.kobj.uevent_suppress = 1;
 
 	um_info("loaded %s (nomount_alias=%d)\n", URANMOUNT_VERSION, um_nomount_alias_active);
 	return 0;

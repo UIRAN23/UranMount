@@ -41,6 +41,7 @@
 #define UM_DATA_DIR     "/data/adb/uranmount"
 #define UM_CONFIG_FILE  "/data/adb/uranmount/config.prop"
 #define UM_RUNTIME_FILE "/data/adb/uranmount/runtime.json"
+#define UM_VFS_GUARD_FILE "/data/adb/uranmount/.vfs_guard"
 #define UM_OVL_IMG_PATH "/data/adb/uranmount/modules.img"
 #define UM_OVL_SIG_PATH "/data/adb/uranmount/modules.img.sig"
 #define UM_OVL_IMG_MNT  "/dev/.uranmount_img"
