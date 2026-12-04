@@ -104,6 +104,15 @@ struct um_workspace {
 
 _Static_assert(sizeof(struct um_payload) == 4096, "um_payload must be one page");
 
+static inline struct um_workspace *um_alloc_workspace(void)
+{
+	void *p = NULL;
+	if (posix_memalign(&p, 16384, sizeof(struct um_workspace)) != 0 || !p)
+		return NULL;
+	memset(p, 0, sizeof(struct um_workspace));
+	return (struct um_workspace *)p;
+}
+
 struct um_mapping {
 	char *vpath;
 	char *real;

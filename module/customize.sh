@@ -78,7 +78,7 @@ try_load_ko() {
             return 0
         fi
         case "$out" in
-            *"File exists"*) return 0 ;;
+            *"File exists"*) ;;
             *) rmmod uranmount 2>/dev/null || true ;;
         esac
     fi
@@ -91,9 +91,6 @@ try_load_ko() {
             log_ins "status: active via lkm_loader ($("$MODPATH/bin/uranmount" version 2>/dev/null))"
             return 0
         fi
-        case "$out" in
-            *"File exists"*) return 0 ;;
-        esac
         ui_print "  [!] lkm_loader: $out"
     fi
 

@@ -556,10 +556,11 @@ int main(int argc, char **argv)
 				ret = syscall(SYS_finit_module, mfd, params, 0);
 		}
 		if (ret == 0 || errno == EEXIST) {
+			int existed = (ret != 0 && errno == EEXIST);
 			if (kfd >= 0) close(kfd);
 			munmap(mod_buf, map_sz);
 			close(mfd);
-			printf("[+] Loaded: %s\n", argv[1]);
+			printf("[+] %s: %s\n", existed ? "Already loaded" : "Loaded", argv[1]);
 			return 0;
 		}
 

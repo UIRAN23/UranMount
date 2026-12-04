@@ -572,20 +572,19 @@ static void um_collect_stats(struct um_stats *st)
 static int um_process_payload(unsigned long user_addr)
 {
 	struct um_payload *payload;
-	struct page *page;
-	unsigned long pg_off = offset_in_page(user_addr);
 	char *buf_ptr, *buf_end;
+	int ret = 0;
 
-	BUILD_BUG_ON(UM_LEAF_HT_BITS + UM_LIST_SKIP_BITS > 32);
+	payload = kmalloc(sizeof(*payload), GFP_KERNEL);
+	if (!payload)
+		return -ENOMEM;
 
-	if (pg_off + sizeof(*payload) > PAGE_SIZE ||
-	    get_user_pages_fast(user_addr, 1, FOLL_WRITE, &page) != 1)
+	if (copy_from_user(payload, (const void __user *)user_addr, sizeof(*payload))) {
+		kfree(payload);
 		return -EFAULT;
-
-	payload = (struct um_payload *)((char *)kmap(page) + pg_off);
+	}
 	if (payload->magic != UM_MAGIC_SIG) {
-		kunmap(page);
-		put_page(page);
+		kfree(payload);
 		return -EFAULT;
 	}
 
@@ -831,10 +830,10 @@ static int um_process_payload(unsigned long user_addr)
 		break;
 	}
 
-	kunmap(page);
-	set_page_dirty_lock(page);
-	put_page(page);
-	return 0;
+	if (copy_to_user((void __user *)user_addr, payload, sizeof(*payload)))
+		ret = -EFAULT;
+	kfree(payload);
+	return ret;
 }
 
 static int um_key_preparse(struct key_preparsed_payload *prep)

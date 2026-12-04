@@ -773,7 +773,7 @@ int um_walk_partitions(struct um_walk *ctx, const char *override_targets)
 
 int um_load_module_vfs(const char *mod_path, const char *targets)
 {
-	struct um_workspace *ws = calloc(1, sizeof(*ws));
+	struct um_workspace *ws = um_alloc_workspace();
 	if (!ws) return -ENOMEM;
 	struct um_walk ctx = { .payload = &ws->payload };
 	int rc = 0;
@@ -799,7 +799,7 @@ out:
 
 int um_unload_module_vfs(const char *mod_path, const char *targets)
 {
-	struct um_workspace *ws = calloc(1, sizeof(*ws));
+	struct um_workspace *ws = um_alloc_workspace();
 	if (!ws) return -ENOMEM;
 	struct um_walk ctx = { .payload = &ws->payload };
 	int rc = 0;
@@ -1339,7 +1339,7 @@ int main(int argc, char **argv)
 		return errno == EWOULDBLOCK ? 1 : 2;
 	}
 
-	struct um_workspace *ws = calloc(1, sizeof(*ws));
+	struct um_workspace *ws = um_alloc_workspace();
 	struct um_args args;
 	int exit_code = 1;
 
